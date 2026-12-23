@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#15151b">
+  <meta name="cutroom-runtime" content="server">
+  <title>Cutroom · 로컬 영상 편집</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" type="module"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wordmark"><span class="brand-mark" aria-hidden="true"></span><span>Cutroom</span></div>
+    <div class="project-label"><span class="project-dot"></span>영상 편집</div>
+    <button id="export" class="button primary export-button" disabled>
+      <span class="icon export-icon" aria-hidden="true"></span>MP4 내보내기
+    </button>
+  </header>
+
+  <main class="workspace">
+    <section class="library panel" aria-labelledby="library-title">
+      <header class="panel-heading">
+        <div><h2 id="library-title">원본 영상</h2><span id="media-count" class="count">0</span></div>
+        <button id="import" class="icon-button quiet" type="button" aria-label="영상 추가" title="영상 추가"><span class="icon plus" aria-hidden="true"></span></button>
+      </header>
+      <input id="files" type="file" accept="video/*,.mkv,.avi,.mov,.m4v,.mts,.m2ts,.mxf" multiple hidden>
+      <button id="dropzone" class="dropzone" type="button">
+        <span class="import-symbol" aria-hidden="true"><span class="icon upload-icon"></span></span>
+        <strong>여기에 영상 놓기</strong>
+        <span>클릭해서 파일을 선택할 수도 있어요</span>
+      </button>
+      <div id="upload-status" class="upload-status" role="status" hidden></div>
+      <div id="assets" class="assets" aria-label="불러온 원본 영상"></div>
+      <p id="library-hint" class="library-hint" hidden>원본을 다시 누르면 타임라인에 추가돼요.</p>
+    </section>
+
+    <section class="viewer panel" aria-labelledby="preview-title">
+      <header class="panel-heading">
+        <div><h2 id="preview-title">미리보기</h2></div>
+        <span id="preview-mode" class="preview-mode">전체 시퀀스</span>
+      </header>
+      <div id="stage" class="stage">
+        <div id="preview-frame" class="preview-frame" hidden><video id="preview" playsinline preload="auto"></video></div>
+        <div id="viewer-empty" class="viewer-empty">
+          <div class="film-symbol" aria-hidden="true"><span></span></div>
+          <strong>편집할 영상을 추가하세요</strong>
+          <button id="hero-import" class="button secondary" type="button"><span class="icon plus" aria-hidden="true"></span>영상 불러오기</button>
+        </div>
+        <div id="preview-note" class="preview-note" hidden>영상을 불러오는 중…</div>
+      </div>
+      <div class="transport">
+        <div id="preview-clock" class="preview-clock" aria-label="재생 위치"><span id="current-time">00:00.00</span><span class="clock-divider">/</span><span id="duration">00:00.00</span></div>
+        <div class="playback-buttons">
+          <button id="previous" class="icon-button quiet" disabled aria-label="이전 클립" title="이전 클립"><span class="icon skip backward" aria-hidden="true"></span></button>
+          <button id="play" class="icon-button play-button" disabled aria-label="재생" title="재생 / 일시 정지 (Space)"><span class="icon play" aria-hidden="true"></span></button>
+          <button id="next" class="icon-button quiet" disabled aria-label="다음 클립" title="다음 클립"><span class="icon skip forward" aria-hidden="true"></span></button>
+        </div>
+        <button id="mute" class="icon-button quiet" disabled aria-label="음소거" title="음소거"><span class="icon volume" aria-hidden="true">♪</span></button>
+      </div>
+    </section>
+
+    <section class="inspector panel" aria-labelledby="inspector-title">
+      <header class="panel-heading">
+        <div><h2 id="inspector-title">클립 설정</h2></div>
+      </header>
+      <div id="inspector-empty" class="inspector-empty">
+        <span class="sliders" aria-hidden="true"><i></i><i></i><i></i></span>
+        <p>타임라인에서 클립을 선택하세요.</p>
+      </div>
+      <div id="inspector-body" class="inspector-body" hidden>
+        <div class="selected-file"><span class="selected-indicator"></span><strong id="selected-name"></strong></div>
+        <section class="setting-group">
+          <h3>원본 구간</h3>
+          <div class="field-row">
+            <label for="trim-start">시작점 (초)<input id="trim-start" type="number" min="0" step="any" inputmode="decimal"></label>
+            <label for="trim-end">끝점 (초)<input id="trim-end" type="number" min="0" step="any" inputmode="decimal"></label>
+          </div>
+          <div class="field-row mark-buttons">
+            <button id="set-start" class="button soft" type="button">현재 위치로 시작</button>
+            <button id="set-end" class="button soft" type="button">현재 위치로 끝</button>
+          </div>
+        </section>
+        <section class="setting-group">
+          <h3>재생 속도</h3>
+          <div class="speed-options" id="speeds" aria-label="배속 선택">
+            <button type="button" data-rate="0.5">0.5×</button>
+            <button type="button" data-rate="1">1×</button>
+            <button type="button" data-rate="1.5">1.5×</button>
+            <button type="button" data-rate="2">2×</button>
+          </div>
+          <label class="custom-rate" for="rate">직접 지정<input id="rate" type="number" min="0.25" max="4" step="any" inputmode="decimal"><span>×</span></label>
+        </section>
+        <div class="output-length"><span>편집 후 길이</span><strong id="clip-length">00:00.00</strong></div>
+      </div>
+    </section>
+
+    <section class="timeline panel" aria-labelledby="timeline-title">
+      <header class="timeline-header">
+        <div class="timeline-title"><h2 id="timeline-title">타임라인</h2><span id="clip-count" class="count">0</span></div>
+        <div class="timeline-tools">
+          <button id="undo" class="button toolbar-button" disabled title="실행 취소 (⌘/Ctrl+Z)" aria-label="실행 취소"><span class="icon undo-icon" aria-hidden="true">↶</span></button>
+          <span class="divider"></span>
+          <button id="split" class="button toolbar-button" disabled title="재생 위치에서 분할 (S)"><span class="icon scissors" aria-hidden="true">✂</span>분할</button>
+          <button id="move-left" class="button toolbar-button direction-button" disabled aria-label="클립을 앞으로 이동" title="클립을 앞으로 이동">←</button>
+          <button id="move-right" class="button toolbar-button direction-button" disabled aria-label="클립을 뒤로 이동" title="클립을 뒤로 이동">→</button>
+          <button id="remove" class="button toolbar-button" disabled title="선택 클립 삭제 (Delete)"><span class="icon trash" aria-hidden="true"></span>삭제</button>
+        </div>
+      </header>
+      <div class="timeline-body">
+        <div class="track-label" aria-hidden="true"><div></div><span><i class="icon mini-film"></i>영상</span></div>
+        <div id="timeline-scroll" class="timeline-scroll">
+          <div id="timeline-content" class="timeline-content">
+            <div id="ruler" class="ruler" aria-label="타임라인 시간 눈금"></div>
+            <div id="track" class="track" aria-label="편집 클립"></div>
+            <div id="timeline-empty" class="timeline-empty">영상을 추가하면 여기에 클립이 표시돼요</div>
+            <div id="playhead" class="playhead" aria-hidden="true"><span></span></div>
+          </div>
+        </div>
+      </div>
+      <footer class="timeline-footer">
+        <span id="total-status">클립 0개</span>
+        <span class="keyboard"><kbd>Space</kbd> 재생 <kbd>S</kbd> 분할 <kbd>Shift</kbd> 2× 미리보기</span>
+      </footer>
+    </section>
+  </main>
+
+  <dialog id="export-dialog" aria-labelledby="export-title">
+    <div class="dialog-heading">
+      <h2 id="export-title">MP4 내보내기</h2>
+      <button id="close-export" class="icon-button quiet" type="button" aria-label="닫기">×</button>
+    </div>
+    <p id="export-status" role="status">클립을 연결하는 중이에요.</p>
+    <div id="progress-row" class="progress-row"><progress id="export-progress" max="100" value="0"></progress><span id="export-percent">0%</span></div>
+    <a id="download" class="button primary" download="cutroom.mp4" hidden>MP4 다운로드</a>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>
