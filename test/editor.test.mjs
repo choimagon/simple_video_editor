@@ -88,3 +88,10 @@ test('unsafe or invalid clip and output values are rejected or reset', () => {
   }
   assert.deepEqual(settingsFor({ fps: 'abc', resolution: -1, audio: 0 }), settingsFor());
 });
+
+test('speed changes keep synthesized silence out of the tempo filter', () => {
+  const input = { ...clip, source: { ...source, audioIndex: undefined }, rate: 2, output: 2.25 };
+  const args = clipArgs(input, 'in', 720, 720, 'part');
+  assert.equal(args[args.indexOf('-af') + 1], 'anull');
+  assert.equal(args[args.indexOf('-t') + 1], '2.250000');
+});

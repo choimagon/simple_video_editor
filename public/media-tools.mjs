@@ -108,7 +108,12 @@ export function clipArgs(clip, input, width, height, outputFile, settings = defa
     `trim=duration=${duration}`, `setpts=(PTS-STARTPTS)/${rate}`, ...framing(clip, width, height),
     'setsar=1', 'tpad=stop_mode=clone:stop_duration=1', `fps=${settings.fps}`,
   ].join(',');
-  const audio = [`atrim=duration=${duration}`, 'asetpts=PTS-STARTPTS', ...audioTempo(rate), `volume=${volume}`, 'aresample=48000', 'apad'].join(',');
+  // anullsrc already spans the output. Passing its unsigned silence through
+  // atempo can introduce a DC offset, so only retime actual source samples.
+  const audio = silent ? 'anull' : [
+    `atrim=duration=${duration}`, 'asetpts=PTS-STARTPTS', ...audioTempo(rate),
+    `volume=${volume}`, 'aresample=48000', 'apad',
+  ].join(',');
   return [
     '-ss', start.toFixed(6), ...safeInput, '-i', input,
     ...(settings.audio && silent ? ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo'] : []),
