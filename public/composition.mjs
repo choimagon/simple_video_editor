@@ -13,12 +13,12 @@ export function validLayer(c, duration) {
   if (c.offset != null && (!Number.isFinite(c.offset) || c.offset < 0 || c.offset > 1e8)) return false;
   const { x, y, w, h, opacity } = { ...fullBox, ...c };
   if (![x, y, w, h, opacity].every(n => Number.isFinite(n) && n >= 0 && n <= 1)) return false;
-  if (w < .02 || h < .02 || x + w > 1.000001 || y + h > 1.000001) return false;
+  if (w <= 0 || h <= 0 || x + w > 1.000001 || y + h > 1.000001) return false;
   if (!c.shape) return !!duration;
   return typeof c.shape === 'string' && Object.hasOwn(shapes, c.shape) && c.rate === 1
     && typeof c.text === 'string' && c.text.length <= 500
     && [c.color, c.ink].every(color => typeof color === 'string' && /^#[0-9a-f]{6}$/i.test(color))
-    && Number.isInteger(c.font) && c.font >= 12 && c.font <= 160;
+    && Number.isFinite(c.font) && c.font >= 1 && c.font <= 720;
 }
 
 // A null offset joins the preceding cut on that track. Timed overlays keep
@@ -42,10 +42,40 @@ export function canvasSize(clips, settings, sourceFor = c => c.source) {
 
 export function boxPixels(clip, width, height) {
   const { x, y, w, h } = { ...fullBox, ...clip };
-  const even = value => Math.round(value / 2) * 2;
-  const bw = Math.max(2, even(w * width));
-  const bh = Math.max(2, even(h * height));
-  return [Math.min(width - bw, even(x * width)), Math.min(height - bh, even(y * height)), bw, bh];
+  const bw = Math.max(2, Math.round(w * width));
+  const bh = Math.max(2, Math.round(h * height));
+  return [Math.min(width - bw, Math.round(x * width)), Math.min(height - bh, Math.round(y * height)), bw, bh];
+}
+
+// Keep fractional values until display or export. Repeated resizing then
+// preserves the original aspect, even if one edge lands between pixels.
+export function resizeBox(box, size, changes, corner = '', locked = box.lockRatio !== false) {
+  const [width, height] = size;
+  const left = corner.includes('w');
+  const top = corner.includes('n');
+  const rightEdge = box.x + box.w;
+  const bottomEdge = box.y + box.h;
+  const maxW = corner ? (left ? rightEdge : 1 - box.x) : 1;
+  const maxH = corner ? (top ? bottomEdge : 1 - box.y) : 1;
+  const limit = (v, min, max) => Math.min(max, Math.max(min, v));
+  let { w, h } = box;
+  if (locked && (changes.w != null || changes.h != null)) {
+    const factor = changes.w != null ? changes.w / w : changes.h / h;
+    const k = limit(factor, Math.max(2 / width / w, 2 / height / h), Math.min(maxW / w, maxH / h));
+    w = Math.min(1, w * k);
+    h = Math.min(1, h * k);
+  } else {
+    if (changes.w != null) w = limit(changes.w, 2 / width, maxW);
+    if (changes.h != null) h = limit(changes.h, 2 / height, maxH);
+  }
+  const x = limit(left ? rightEdge - w : changes.x ?? box.x, 0, 1 - w);
+  const y = limit(top ? bottomEdge - h : changes.y ?? box.y, 0, 1 - h);
+  const result = { x, y, w, h };
+  if (box.shape) {
+    // Reuse the starting font when the user holds Alt midway through a drag.
+    result.font = locked ? limit(box.font * (h / box.h), 1, 720) : box.font;
+  }
+  return result;
 }
 
 // Render one continuous part per set of simultaneous clips, independent of
@@ -83,6 +113,11 @@ export function partArgs(part, width, height, pathFor, outputFile, settings) {
   const inputs = [];
   const { fps, audio } = settings;
   const graph = [`color=black:size=${width}x${height}:rate=${fps}[base0]`];
+  // Do not let chroma subsampling round an odd layer coordinate down.
+  // Keep these composites at 4:4:4 until the final H.264 encode.
+  const precise = layers.some(c => boxPixels(c, width, height).some(n => n % 2));
+  const alphaFormat = precise ? 'yuva444p' : 'yuva420p';
+  const overlayFormat = precise ? ':format=yuv444' : '';
   const sounds = [];
   for (const [i, clip] of layers.entries()) {
     const [x, y, w, h] = boxPixels(clip, width, height);
@@ -96,7 +131,7 @@ export function partArgs(part, width, height, pathFor, outputFile, settings) {
     } else {
       inputs.push('-ss', start.toFixed(7), ...safeInput, '-i', path);
       filters.push(`[${i}:${source.videoIndex}]trim=duration=${span}`, `setpts=(PTS-STARTPTS)/${rate}`,
-        ...framing(clip, w, h, true), 'setsar=1', 'tpad=stop_mode=clone:stop_duration=1', `fps=${fps}`);
+        ...framing(clip, w, h, alphaFormat), 'setsar=1', 'tpad=stop_mode=clone:stop_duration=1', `fps=${fps}`);
       if (audio && source.audioIndex !== undefined && volume > 0) {
         graph.push([`[${i}:${source.audioIndex}]atrim=duration=${span}`, 'asetpts=PTS-STARTPTS',
           ...audioTempo(rate), `volume=${volume}`, 'aresample=48000', `aformat=channel_layouts=stereo[a${i}]`].join(','));
@@ -104,9 +139,9 @@ export function partArgs(part, width, height, pathFor, outputFile, settings) {
       }
     }
     if (opacity !== 1) filters.push('format=rgba', `colorchannelmixer=aa=${opacity}`);
-    filters.push('format=yuva420p');
+    filters.push(`format=${alphaFormat}`);
     graph.push(filters.join(',') + `[v${i}]`);
-    graph.push(`[base${i}][v${i}]overlay=x=${x}:y=${y}:eof_action=repeat[base${i + 1}]`);
+    graph.push(`[base${i}][v${i}]overlay=x=${x}:y=${y}:eof_action=repeat${overlayFormat}[base${i + 1}]`);
   }
   if (audio) {
     graph.push('anullsrc=r=48000:cl=stereo[silence]');

@@ -1,4 +1,4 @@
-import { canvasSize, fullBox, layout, maxTracks, planMovie, shapeLimit, shapes } from './composition.mjs';
+import { boxPixels, canvasSize, fullBox, layout, maxTracks, planMovie, resizeBox, shapeLimit, shapes } from './composition.mjs';
 import { createScene, graphicPng } from './scene.mjs';
 import { fileKey, projectHash, readProject, cacheFile, recallFile, forgetFiles } from './project.mjs';
 import { defaultSettings } from './media-tools.mjs';
@@ -449,6 +449,10 @@ function renderInspector() {
   byId('inspector-body').hidden = !segment;
   if (!segment) return;
   const { clip } = segment;
+  if (byId('geometry').dataset.clip !== clip.id) {
+    byId('geometry').dataset.clip = clip.id;
+    document.querySelector('.inspector').scrollTop = 0;
+  }
   placementControls(segment);
   byId('clip-length').textContent = clock(segmentLength(clip));
   if (clip.shape) {
@@ -491,6 +495,8 @@ function sizePreview() {
   const stage = byId('stage');
   const frame = byId('preview-frame');
   const [w, h] = dimensions();
+  const current = selectedSegment();
+  if (current) showGeometry(current.clip);
   const aspect = w / h;
   const width = Math.min(stage.clientWidth, stage.clientHeight * aspect);
   frame.style.width = `${width}px`;
@@ -839,9 +845,48 @@ function applyLayout(mode) {
   } else commit();
 }
 
+let usePixels = true;
+const boxFields = ['x', 'y', 'w', 'h'];
+let editingBox = null;
+
 function showGeometry(clip) {
-  for (const key of ['x', 'y', 'w', 'h']) byId('box-' + key).value = Number((clip[key] * 100).toFixed(2));
+  const size = dimensions();
+  const pixels = boxPixels(clip, ...size);
+  byId('lock-ratio').checked = clip.lockRatio !== false;
+  if (clip.shape && document.activeElement !== byId('font')) byId('font').value = Number(clip.font.toFixed(2));
+  byId('box-size').textContent = `${pixels[2]} × ${pixels[3]} px`;
+  byId('canvas-size').textContent = `화면 ${size[0]} × ${size[1]}`;
+  for (const [i, key] of boxFields.entries()) {
+    const input = byId('box-' + key);
+    if (editingBox?.id === clip.id && editingBox.field === key) continue;
+    const extent = size[i % 2];
+    const max = i < 2 ? 1 - (i === 0 ? clip.w : clip.h) : 1;
+    const min = i < 2 ? 0 : 2;
+    input.min = usePixels ? min : Number((min * 100 / extent).toFixed(3));
+    input.max = usePixels ? (i < 2 ? extent - pixels[i + 2] : extent) : Number((max * 100).toFixed(3));
+    input.step = usePixels ? '1' : 'any';
+    input.value = usePixels ? pixels[i] : Number((clip[key] * 100).toFixed(3));
+  }
 }
+
+function setGeometryUnit(pixels) {
+  usePixels = pixels;
+  byId('unit-px').setAttribute('aria-pressed', String(pixels));
+  byId('unit-percent').setAttribute('aria-pressed', String(!pixels));
+  showGeometry(selectedSegment().clip);
+}
+
+byId('unit-px').addEventListener('click', () => setGeometryUnit(true));
+byId('unit-percent').addEventListener('click', () => setGeometryUnit(false));
+byId('center-box').addEventListener('click', () => applyLayout('center'));
+byId('lock-ratio').addEventListener('change', event => {
+  const { clip } = selectedSegment();
+  stopPlayback();
+  remember();
+  clip.lockRatio = event.target.checked;
+  refreshTransport();
+  persist(true);
+});
 
 function placementControls(segment) {
   const { clip, lane, start } = segment;
@@ -853,13 +898,13 @@ function placementControls(segment) {
   showGeometry(clip);
   byId('video-options').hidden = !!clip.shape;
   byId('shape-options').hidden = !clip.shape;
+  byId('caption-field').hidden = !clip.shape;
   for (const name of ['side', 'stack']) byId('layout').querySelector('[value="' + name + '"]').disabled = !!clip.shape;
   if (!clip.shape) return;
   byId('shape-type').value = clip.shape;
   byId('shape-color').value = clip.color;
   byId('shape-color').disabled = clip.shape === 'text';
   byId('ink').value = clip.ink;
-  byId('font').value = clip.font;
   byId('caption').value = clip.text;
   byId('shape-duration').value = secondsInput(segmentLength(clip));
 }
@@ -942,7 +987,7 @@ for (const [id, field] of Object.entries({
     if (field === 'opacity') {
       clip.opacity = input.valueAsNumber / 100;
       byId('opacity-label').textContent = input.value + '%';
-    } else if (field === 'font') clip.font = clamp(Math.round(Number(input.value)), 12, 160);
+    } else if (field === 'font') clip.font = clamp(Number(input.value), 1, 720);
     else clip[field] = input.value;
     byId('shape-color').disabled = clip.shape === 'text';
     cue(false);
@@ -956,23 +1001,55 @@ for (const [id, field] of Object.entries({
   });
   input.addEventListener('change', () => {
     editing = null;
-    if (field === 'font') input.value = selectedSegment()?.clip.font || 44;
+    if (field === 'font') input.value = Number((selectedSegment()?.clip.font ?? 44).toFixed(2));
     renderTrack();
     persist(true);
   });
 }
 
-for (const field of ['x', 'y', 'w', 'h']) {
-  byId('box-' + field).addEventListener('change', event => {
+for (const field of boxFields) {
+  const input = byId('box-' + field);
+  input.addEventListener('focus', stopPlayback);
+  input.addEventListener('input', () => {
     const { clip } = selectedSegment();
-    const n = event.target.valueAsNumber / 100;
-    if (!Number.isFinite(n)) return showGeometry(clip);
-    stopPlayback();
-    remember();
-    clip[field] = clamp(n, ['w', 'h'].includes(field) ? .02 : 0, 1);
-    clip.x = Math.min(clip.x, 1 - clip.w);
-    clip.y = Math.min(clip.y, 1 - clip.h);
-    commit();
+    const n = input.valueAsNumber;
+    if (!Number.isFinite(n)) return;
+    if (editingBox?.id !== clip.id || editingBox.field !== field) {
+      editingBox = { id: clip.id, field, before: { ...clip } };
+      remember();
+    }
+    const size = dimensions();
+    const extent = field === 'w' || field === 'x' ? size[0] : size[1];
+    const fraction = usePixels ? Math.round(n) / extent : n / 100;
+    // Always use the box from the beginning of this edit, not intermediate
+    // digits. A temporary oversized value must not permanently move the clip.
+    Object.assign(clip, resizeBox(editingBox.before, size, { [field]: fraction }));
+    showGeometry(clip);
+    cue(false);
+    refreshTransport();
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => persist(true), 200);
+  });
+  input.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && editingBox) {
+      event.preventDefault();
+      editingBox = null;
+      undo();
+      input.blur();
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      input.blur();
+    }
+  });
+  input.addEventListener('blur', () => {
+    const clip = selectedSegment()?.clip;
+    if (editingBox && clip?.id === editingBox.id && !Number.isFinite(input.valueAsNumber)) {
+      Object.assign(clip, editingBox.before);
+      cue(false);
+    }
+    editingBox = null;
+    if (clip) showGeometry(clip);
+    persist(true);
   });
 }
 
@@ -982,20 +1059,21 @@ stageFrame.addEventListener('pointerdown', event => {
   const layer = event.target.closest('.scene-layer');
   if (!layer || event.button !== 0 || transform) return;
   event.preventDefault();
+  if (editingBox) document.activeElement.blur();
   stopPlayback();
   const clip = clips.find(c => c.id === layer.dataset.layer);
   setPosition(position, clip.id);
   revealLane(clip.lane);
   const bounds = stageFrame.getBoundingClientRect();
   transform = {
-    clip, before: { ...clip }, resize: !!event.target.closest('.resize-layer'),
+    clip, before: { ...clip }, corner: event.target.closest('.resize-layer')?.dataset.corner,
     x: event.clientX, y: event.clientY, width: bounds.width, height: bounds.height, pointer: event.pointerId,
   };
   stageFrame.setPointerCapture(event.pointerId);
 });
 stageFrame.addEventListener('pointermove', event => {
   if (!transform || event.pointerId !== transform.pointer) return;
-  const { clip, before, x, y, width, height, resize } = transform;
+  const { clip, before, x, y, width, height, corner } = transform;
   const dx = (event.clientX - x) / width;
   const dy = (event.clientY - y) / height;
   if (!transform.changed) {
@@ -1003,16 +1081,19 @@ stageFrame.addEventListener('pointermove', event => {
     remember();
     transform.changed = true;
   }
-  if (resize) {
-    if (clip.shape || event.altKey) {
-      clip.w = clamp(before.w + dx, .02, 1 - clip.x);
-      clip.h = clamp(before.h + dy, .02, 1 - clip.y);
-    } else {
-      const scale = clamp(1 + (Math.abs(dx) > Math.abs(dy) ? dx / before.w : dy / before.h),
-        Math.max(.02 / before.w, .02 / before.h), Math.min((1 - before.x) / before.w, (1 - before.y) / before.h));
-      clip.w = before.w * scale;
-      clip.h = before.h * scale;
+  if (corner) {
+    const dw = corner.includes('w') ? -dx : dx;
+    const dh = corner.includes('n') ? -dy : dy;
+    const locked = before.lockRatio !== false && !event.altKey;
+    const changes = { w: before.w + dw, h: before.h + dh };
+    if (locked) {
+      // Project the pointer onto the original diagonal for smooth corner drags.
+      const w = before.w * width;
+      const h = before.h * height;
+      const scale = 1 + (dw * width * w + dh * height * h) / (w * w + h * h);
+      changes.w = before.w * scale;
     }
+    Object.assign(clip, resizeBox(before, dimensions(), changes, corner, locked));
   } else {
     clip.x = clamp(before.x + dx, 0, 1 - clip.w);
     clip.y = clamp(before.y + dy, 0, 1 - clip.h);
@@ -1323,7 +1404,7 @@ function exportData() {
   const name = (clean || 'cutroom') + '.mp4';
   return {
     name, settings: { ...settings },
-    clips: clips.map(({ id, assetId, ...edit }) => ({ ...edit, assetId: media.get(assetId)?.sourceId })),
+    clips: clips.map(({ id, assetId, lockRatio, ...edit }) => ({ ...edit, assetId: media.get(assetId)?.sourceId })),
   };
 }
 

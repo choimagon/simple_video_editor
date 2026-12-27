@@ -1,4 +1,4 @@
-import { fullBox, layout, validLayer, partArgs, planMovie, canvasSize, boxPixels } from '../public/composition.mjs';
+import { fullBox, layout, validLayer, partArgs, planMovie, canvasSize, boxPixels, resizeBox } from '../public/composition.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileKey, projectHash, readProject } from '../public/project.mjs';
@@ -150,4 +150,52 @@ test('invalid coordinates, transparency and captions are rejected', () => {
     { color: 'red' }, { text: 'x'.repeat(501) }, { shape: 'unknown' }]) {
     assert.equal(validLayer({ ...graphic, ...bad }), false);
   }
+});
+
+test('a locked video or graphic resizes proportionally by either dimension without rounding drift', () => {
+  const size = [1280, 720];
+  const shape = { ...fullBox, w: .25, h: .25, x: .75, y: .75 };
+  const bigger = resizeBox(shape, size, { w: .5 });
+  assert.deepEqual(boxPixels(bigger, ...size), [640, 360, 640, 360]);
+  const smaller = resizeBox(bigger, size, { h: 113 / 720 });
+  assert.deepEqual(boxPixels(resizeBox(smaller, size, { w: .25 }), ...size).slice(2), [320, 180]);
+  const wide = resizeBox({ ...shape, h: .125 }, size, { h: .25 });
+  assert.equal(wide.w, .5);
+  assert.deepEqual(boxPixels(resizeBox(shape, size, { h: .5 }, '', false), ...size), [960, 360, 320, 360]);
+});
+
+test('resizing from the upper left anchors the opposite corner and respects canvas boundaries', () => {
+  const box = { x: .25, y: .25, w: .25, h: .25 };
+  assert.deepEqual(resizeBox(box, [1280, 720], { w: .8 }, 'nw'), { x: 0, y: 0, w: .5, h: .5 });
+  assert.deepEqual(resizeBox(box, [1280, 720], { w: .5 }, 'ne'), { x: .25, y: 0, w: .5, h: .5 });
+  assert.deepEqual(resizeBox(box, [1280, 720], { h: .4 }, 'sw'), { x: .5 - .4, y: .25, w: .4, h: .4 });
+  assert.deepEqual(resizeBox(box, [1280, 720], { w: 2 }, 'se'), { ...box, w: .75, h: .75 });
+});
+
+test('unlocked sizes, odd pixel coordinates and ratio preferences survive link restoration', () => {
+  const size = [640, 360];
+  const video = { ...inset, lockRatio: false, x: 51 / 640, y: 25 / 360, w: 321 / 640, h: 181 / 360 };
+  const project = { ...state, clips: [base, video, graphic] };
+  const { clips } = readProject(projectHash(project));
+  assert.equal(clips[1].lockRatio, false);
+  assert.notEqual(clips[2].lockRatio, false);
+  assert.deepEqual(boxPixels(clips[1], ...size), [51, 25, 321, 181]);
+  assert.deepEqual(boxPixels(resizeBox(clips[1], size, { w: .5 }), ...size), [51, 25, 320, 181]);
+  const part = planMovie([base, video], 30).find(p => p.layers.length === 2);
+  const args = partArgs(part, ...size, () => 'video.mp4', 'part.mkv', settingsFor());
+  assert.match(args[args.indexOf('-filter_complex') + 1], /overlay=x=51:y=25:.*format=yuv444/);
+});
+
+test('locked shapes and captions scale their type, including after a fractional resize and reload', () => {
+  const size = [1920, 1080];
+  const text = { ...graphic, shape: 'text', w: .5, h: .5 };
+  const small = { ...text, ...resizeBox(text, size, { w: 40 / 1920 }) };
+  const [restored] = readProject(projectHash({ ...state, clips: [small] })).clips;
+  assert.deepEqual(boxPixels(restored, ...size), [0, 0, 40, 23]);
+  assert.equal(restored.font, small.font);
+  assert.equal(resizeBox(restored, size, { h: .5 }).font, text.font);
+  assert.equal(resizeBox(graphic, size, { h: .5 }, 'se').font, 20);
+  assert.equal(resizeBox(graphic, size, { h: .5 }, 'se', false).font, 40);
+  assert.equal(resizeBox(graphic, size, { x: 0 }).font, 40);
+  for (const font of [0, Infinity, 721]) assert.equal(validLayer({ ...graphic, font }), false);
 });

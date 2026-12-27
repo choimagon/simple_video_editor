@@ -90,10 +90,14 @@ export function createScene(frame, onError) {
     root.className = 'scene-layer';
     root.dataset.layer = clip.id;
     const surface = document.createElement(clip.shape ? 'canvas' : 'video');
-    const handle = document.createElement('span');
-    handle.className = 'resize-layer';
-    handle.title = '드래그해서 크기 조절';
-    root.append(surface, handle);
+    root.append(surface);
+    for (const corner of ['se', 'sw', 'ne', 'nw']) {
+      const handle = document.createElement('span');
+      handle.className = 'resize-layer';
+      handle.dataset.corner = corner;
+      handle.title = '드래그해서 크기 조절 · Alt/Option으로 비율 고정 해제';
+      root.append(handle);
+    }
     frame.append(root);
     const state = { root, surface, time: 0 };
     nodes.set(clip.id, state);

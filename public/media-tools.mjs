@@ -57,10 +57,11 @@ export function outputSize(width, height, settings = defaultSettings) {
   return [width, height].map((size) => even(size * factor));
 }
 
-export function framing(clip, width, height, transparent = false) {
+export function framing(clip, width, height, alphaFormat = null) {
   const { source, fill, align = 50 } = clip;
   const factor = (fill ? Math.max : Math.min)(width / source.width, height / source.height);
-  const [w, h] = [source.width, source.height].map((size) => Math.max(2, Math.round(size * factor / 2) * 2));
+  const step = alphaFormat === 'yuva444p' ? 1 : 2;
+  const [w, h] = [source.width, source.height].map(size => Math.max(2, Math.round(size * factor / step) * step));
   if (fill) {
     // Crop before scaling to avoid a huge intermediate frame for very wide videos.
     const ratio = width / height;
@@ -70,7 +71,7 @@ export function framing(clip, width, height, transparent = false) {
       : 'crop=iw:ih*' + height / h + ':0:(ih-oh)*' + x;
     return [crop, `scale=${width}:${height}`];
   }
-  if (transparent) return [`scale=${w}:${h}`, 'format=yuva420p', `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0`];
+  if (alphaFormat) return [`scale=${w}:${h}`, `format=${alphaFormat}`, `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0`];
   return [`scale=${w}:${h}`, `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`];
 }
 

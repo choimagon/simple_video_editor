@@ -22,7 +22,8 @@ export async function fileKey(file) {
 
 export function projectHash({ media, clips, position, selected, settings }) {
   if (!media.size && !clips.length && !settings.tracks) return '';
-  const multi = settings.tracks || clips.some(c => c.shape || c.lane || c.offset != null
+  const unlocked = clips.flatMap((c, i) => c.lockRatio === false ? [i] : []);
+  const multi = settings.tracks || unlocked.length || clips.some(c => c.shape || c.lane || c.offset != null
     || Object.keys(fullBox).some(k => c[k] != null && c[k] !== fullBox[k]));
   const prefix = multi ? '#cutroom=2.' : '#cutroom=1.';
   const indices = new Map();
@@ -33,10 +34,11 @@ export function projectHash({ media, clips, position, selected, settings }) {
   const edits = clips.map((c) => [
     c.shape ? -1 : indices.get(c.assetId), round(c.start), round(c.end), c.rate, c.volume, Number(c.fill), c.align,
     ...(multi ? [c.lane ?? 0, c.offset == null ? null : round(c.offset),
-      ...Object.keys(fullBox).map(k => round(c[k] ?? fullBox[k]))] : []),
+      ...Object.keys(fullBox).map(k => c[k] ?? fullBox[k])] : []),
     ...(c.shape ? [c.shape, c.text, c.color, c.ink, c.font] : []),
   ]);
   const data = [sources, edits, round(position), clips.findIndex((clip) => clip.id === selected), settings];
+  if (unlocked.length) data.push(unlocked);
   const hash = prefix + base64url(new TextEncoder().encode(JSON.stringify(data)));
   if (hash.length > maxLength) throw new Error('편집 링크가 너무 길어요.');
   return hash;
@@ -53,9 +55,10 @@ export function readProject(hash) {
   const bytes = Uint8Array.from(atob(payload.replaceAll('-', '+').replaceAll('_', '/')), (c) => c.charCodeAt(0));
   const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   check(Array.isArray(data));
-  const [sources, edits, position, selectedIndex, output] = data;
+  const [sources, edits, position, selectedIndex, output, unlocked = []] = data;
   check(Array.isArray(sources) && (sources.length || prefix === '#cutroom=2.') && sources.length <= 300);
   check(Array.isArray(edits) && edits.length <= 300);
+  check(Array.isArray(unlocked) && unlocked.length <= edits.length && unlocked.every(i => Number.isInteger(i) && i >= 0 && i < edits.length));
   const ids = new Set();
   const assets = sources.map((entry) => {
     check(Array.isArray(entry));
@@ -78,6 +81,7 @@ export function readProject(hash) {
     check(validLayer(clip, assets[i]?.duration));
     return clip;
   });
+  for (const index of unlocked) clips[index].lockRatio = false;
   check(Number.isInteger(selectedIndex) && selectedIndex >= -1 && selectedIndex < clips.length);
   check(Number.isFinite(position) && position >= 0);
   return { assets, clips, selected: clips[selectedIndex]?.id ?? null, position, settings: settingsFor(output) };

@@ -87,6 +87,35 @@
       </div>
       <div id="inspector-body" class="inspector-body" hidden>
         <div class="selected-file"><span class="selected-indicator"></span><strong id="selected-name"></strong></div>
+        <div id="caption-field" hidden>
+          <label for="caption">자막</label>
+          <textarea id="caption" rows="2" maxlength="500" placeholder="도형에 넣을 글자를 입력하세요"></textarea>
+        </div>
+        <section class="setting-group" id="geometry" aria-labelledby="geometry-title">
+          <div class="geometry-header">
+            <h3 id="geometry-title">크기와 위치</h3>
+            <div class="geometry-units" role="group" aria-label="크기와 위치 단위">
+              <button type="button" id="unit-px" aria-pressed="true" title="출력 영상의 픽셀">px</button>
+              <button type="button" id="unit-percent" aria-pressed="false" title="화면 너비와 높이에 대한 비율">%</button>
+            </div>
+          </div>
+          <div class="field-row">
+            <label>너비<input id="box-w" type="number" inputmode="decimal"></label>
+            <label>높이<input id="box-h" type="number" inputmode="decimal"></label>
+          </div>
+          <div class="geometry-options">
+            <label title="너비와 높이를 같은 비율로 변경"><input type="checkbox" id="lock-ratio" checked>비율 고정</label>
+            <output id="box-size" aria-label="출력 크기"></output>
+          </div>
+          <div class="field-row">
+            <label>X (왼쪽)<input id="box-x" type="number" inputmode="decimal"></label>
+            <label>Y (위쪽)<input id="box-y" type="number" inputmode="decimal"></label>
+          </div>
+          <div class="geometry-footer">
+            <span id="canvas-size"></span>
+            <button type="button" id="center-box" class="text-action">가운데 정렬</button>
+          </div>
+        </section>
         <section class="setting-group placement">
           <div class="field-row">
             <label>트랙<select id="lane" aria-label="클립 트랙"></select></label>
@@ -97,12 +126,10 @@
               <label>도형<select id="shape-type"></select></label>
               <label>표시 길이 (초)<input id="shape-duration" type="number" min=".04" max="86400" step="any"></label>
             </div>
-            <label for="caption">자막</label>
-            <textarea id="caption" rows="2" maxlength="500" placeholder="도형에 넣을 글자를 입력하세요"></textarea>
             <div class="paint-fields">
               <label>배경<input type="color" id="shape-color"></label>
               <label>글자<input type="color" id="ink"></label>
-              <label>글자 크기<input type="number" min="12" max="160" id="font"></label>
+              <label>글자 크기<input type="number" min="1" max="720" step="any" id="font"></label>
             </div>
           </div>
           <label class="layout-label">화면 배치
@@ -115,14 +142,6 @@
           </label>
           <label class="opacity-label" for="opacity">불투명도 <output id="opacity-label"></output></label>
           <input type="range" min="0" max="100" id="opacity">
-          <details id="geometry"><summary>위치와 크기 (%)</summary>
-            <div class="field-row">
-              <label>X<input id="box-x" type="number" min="0" max="98" step="any"></label>
-              <label>Y<input id="box-y" type="number" min="0" max="98" step="any"></label>
-              <label>너비<input id="box-w" type="number" min="2" max="100" step="any"></label>
-              <label>높이<input id="box-h" type="number" min="2" max="100" step="any"></label>
-            </div>
-          </details>
         </section>
         <div id="video-options">
         <section class="setting-group">
