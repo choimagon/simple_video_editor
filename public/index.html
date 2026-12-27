@@ -58,7 +58,7 @@
         <span id="preview-mode" class="preview-mode">전체 시퀀스</span>
       </header>
       <div id="stage" class="stage">
-        <div id="preview-frame" class="preview-frame" hidden><video id="preview" playsinline preload="auto"></video></div>
+        <div id="preview-frame" class="preview-frame" hidden></div>
         <div id="viewer-empty" class="viewer-empty">
           <div class="film-symbol" aria-hidden="true"><span></span></div>
           <strong>편집할 영상을 추가하세요</strong>
@@ -87,6 +87,44 @@
       </div>
       <div id="inspector-body" class="inspector-body" hidden>
         <div class="selected-file"><span class="selected-indicator"></span><strong id="selected-name"></strong></div>
+        <section class="setting-group placement">
+          <div class="field-row">
+            <label>트랙<select id="lane" aria-label="클립 트랙"></select></label>
+            <label>배치 시작 (초)<input id="offset" type="number" min="0" max="100000000" step="any"></label>
+          </div>
+          <div id="shape-options" hidden>
+            <div class="field-row">
+              <label>도형<select id="shape-type"></select></label>
+              <label>표시 길이 (초)<input id="shape-duration" type="number" min=".04" max="86400" step="any"></label>
+            </div>
+            <label for="caption">자막</label>
+            <textarea id="caption" rows="2" maxlength="500" placeholder="도형에 넣을 글자를 입력하세요"></textarea>
+            <div class="paint-fields">
+              <label>배경<input type="color" id="shape-color"></label>
+              <label>글자<input type="color" id="ink"></label>
+              <label>글자 크기<input type="number" min="12" max="160" id="font"></label>
+            </div>
+          </div>
+          <label class="layout-label">화면 배치
+            <select id="layout">
+              <option value="manual">직접 조절</option><option value="full">전체 화면</option>
+              <option value="pip">작은 화면 (PIP)</option><option value="side">좌우 분할</option>
+              <option value="stack">상하 분할</option><option value="bottom">하단 자막</option>
+              <option value="center">가운데 정렬</option>
+            </select>
+          </label>
+          <label class="opacity-label" for="opacity">불투명도 <output id="opacity-label"></output></label>
+          <input type="range" min="0" max="100" id="opacity">
+          <details id="geometry"><summary>위치와 크기 (%)</summary>
+            <div class="field-row">
+              <label>X<input id="box-x" type="number" min="0" max="98" step="any"></label>
+              <label>Y<input id="box-y" type="number" min="0" max="98" step="any"></label>
+              <label>너비<input id="box-w" type="number" min="2" max="100" step="any"></label>
+              <label>높이<input id="box-h" type="number" min="2" max="100" step="any"></label>
+            </div>
+          </details>
+        </section>
+        <div id="video-options">
         <section class="setting-group">
           <h3>원본 구간</h3>
           <div class="field-row">
@@ -123,6 +161,7 @@
             <input type="range" id="align" min="0" max="100" value="50">
           </div>
         </section>
+        </div>
         <div class="output-length"><span>편집 후 길이</span><strong id="clip-length">00:00.00</strong></div>
       </div>
     </section>
@@ -139,6 +178,11 @@
           <button id="move-right" class="button toolbar-button direction-button" disabled aria-label="클립을 뒤로 이동" title="클립을 뒤로 이동">→</button>
           <button id="remove" class="button toolbar-button" disabled title="선택 클립 삭제 (Delete)"><span class="icon trash" aria-hidden="true"></span>삭제</button>
         </div>
+        <div class="layer-tools">
+          <button class="button toolbar-button" id="add-track" title="위에 빈 트랙 추가">＋ 트랙</button>
+          <button class="button toolbar-button" id="overlay" title="선택한 영상을 앞 영상 위에 겹치기" disabled>겹치기</button>
+          <button class="button toolbar-button" id="add-shape" title="현재 위치에 도형이나 자막 추가">도형·자막</button>
+        </div>
         <div class="zoom-tools">
           <button id="frame-back" class="button toolbar-button" title="한 프레임 뒤로 (←)" aria-label="한 프레임 뒤로">‹</button>
           <button id="frame-forward" class="button toolbar-button" title="한 프레임 앞으로 (→)" aria-label="한 프레임 앞으로">›</button>
@@ -149,7 +193,7 @@
         </div>
       </header>
       <div class="timeline-body">
-        <div class="track-label" aria-hidden="true"><div></div><span><i class="icon mini-film"></i>영상</span></div>
+        <div class="track-label"><div id="track-title">트랙</div><div id="lane-labels"></div></div>
         <div id="timeline-scroll" class="timeline-scroll">
           <div id="timeline-content" class="timeline-content">
             <div id="ruler" class="ruler" aria-label="타임라인 시간 눈금"></div>
@@ -166,6 +210,12 @@
     </section>
   </main>
 
+  <dialog id="shape-dialog" aria-labelledby="shape-title">
+    <div class="dialog-heading"><h2 id="shape-title">도형·자막 추가</h2>
+      <button class="icon-button quiet" id="close-shape" aria-label="닫기">×</button></div>
+    <p>원하는 모양을 고른 뒤 자막을 입력하세요. 미리보기에서 위치와 크기를 바꿀 수 있어요.</p>
+    <div id="shape-list"></div>
+  </dialog>
   <dialog id="export-dialog" aria-labelledby="export-title">
     <div class="dialog-heading">
       <h2 id="export-title">MP4 내보내기</h2>

@@ -1,6 +1,6 @@
-import { settingsFor, validClip } from './media-tools.mjs';
+import { settingsFor } from './media-tools.mjs';
 
-const prefix = '#cutroom=1.';
+import { fullBox, validLayer } from './composition.mjs';
 const maxLength = 512 * 1024;
 const safeName = (name) => typeof name === 'string' && name.length > 0 && name.length <= 512 && !/[\x00-\x1f]/.test(name);
 const round = (v) => Number(v.toFixed(8));
@@ -21,14 +21,20 @@ export async function fileKey(file) {
 }
 
 export function projectHash({ media, clips, position, selected, settings }) {
-  if (!media.size) return '';
+  if (!media.size && !clips.length && !settings.tracks) return '';
+  const multi = settings.tracks || clips.some(c => c.shape || c.lane || c.offset != null
+    || Object.keys(fullBox).some(k => c[k] != null && c[k] !== fullBox[k]));
+  const prefix = multi ? '#cutroom=2.' : '#cutroom=1.';
   const indices = new Map();
   const sources = Array.from(media.values(), ({ id, name, size, duration, width, height }, i) => {
     indices.set(id, i);
     return [id, name, size, duration, width, height];
   });
   const edits = clips.map((c) => [
-    indices.get(c.assetId), round(c.start), round(c.end), c.rate, c.volume, Number(c.fill), c.align,
+    c.shape ? -1 : indices.get(c.assetId), round(c.start), round(c.end), c.rate, c.volume, Number(c.fill), c.align,
+    ...(multi ? [c.lane ?? 0, c.offset == null ? null : round(c.offset),
+      ...Object.keys(fullBox).map(k => round(c[k] ?? fullBox[k]))] : []),
+    ...(c.shape ? [c.shape, c.text, c.color, c.ink, c.font] : []),
   ]);
   const data = [sources, edits, round(position), clips.findIndex((clip) => clip.id === selected), settings];
   const hash = prefix + base64url(new TextEncoder().encode(JSON.stringify(data)));
@@ -40,6 +46,7 @@ export function readProject(hash) {
   function check(condition) {
     if (!condition) throw new Error('올바른 편집 링크가 아니에요.');
   }
+  const prefix = hash.startsWith('#cutroom=2.') ? '#cutroom=2.' : '#cutroom=1.';
   check(hash.startsWith(prefix) && hash.length <= maxLength);
   const payload = hash.slice(prefix.length);
   check(/^[a-zA-Z0-9_-]+$/.test(payload));
@@ -47,7 +54,7 @@ export function readProject(hash) {
   const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
   check(Array.isArray(data));
   const [sources, edits, position, selectedIndex, output] = data;
-  check(Array.isArray(sources) && sources.length && sources.length <= 300);
+  check(Array.isArray(sources) && (sources.length || prefix === '#cutroom=2.') && sources.length <= 300);
   check(Array.isArray(edits) && edits.length <= 300);
   const ids = new Set();
   const assets = sources.map((entry) => {
@@ -62,11 +69,13 @@ export function readProject(hash) {
   });
   const clips = edits.map((entry) => {
     check(Array.isArray(entry));
-    const [i, start, end, rate, volume, fill, align] = entry;
-    check(Number.isInteger(i) && assets[i] && [0, 1].includes(fill));
-    const asset = assets[i];
-    const clip = { id: crypto.randomUUID(), assetId: asset.id, start, end, rate, volume, fill: Boolean(fill), align };
-    check(validClip(clip, asset.duration));
+    const [i, start, end, rate, volume, fill, align, lane = 0, offset = null,
+      x = 0, y = 0, w = 1, h = 1, opacity = 1, shape, text, color, ink, font] = entry;
+    check(Number.isInteger(i) && (i === -1 ? !!shape : assets[i] && !shape) && [0, 1].includes(fill));
+    const clip = { id: crypto.randomUUID(), assetId: assets[i]?.id, start, end, rate, volume,
+      fill: Boolean(fill), align, lane, offset, x, y, w, h, opacity };
+    if (shape) Object.assign(clip, { shape, text, color, ink, font });
+    check(validLayer(clip, assets[i]?.duration));
     return clip;
   });
   check(Number.isInteger(selectedIndex) && selectedIndex >= -1 && selectedIndex < clips.length);

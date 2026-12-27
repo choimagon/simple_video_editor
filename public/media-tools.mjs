@@ -32,6 +32,7 @@ export function settingsFor(value = {}) {
   })) {
     if (choices.includes(value?.[key])) result[key] = value[key];
   }
+  if (Number.isInteger(value?.tracks) && value.tracks > 1 && value.tracks <= 300) result.tracks = value.tracks;
   return result;
 }
 
@@ -56,21 +57,7 @@ export function outputSize(width, height, settings = defaultSettings) {
   return [width, height].map((size) => even(size * factor));
 }
 
-// Round the timeline boundaries once, keeping adjacent parts on the same frame grid.
-export function planClips(clips, fps) {
-  let seconds = 0;
-  let frame = 0;
-  return clips.map((clip) => {
-    seconds += (clip.end - clip.start) / clip.rate;
-    const next = Math.max(frame + 1, Math.round(seconds * fps));
-    const output = (next - frame) / fps;
-    const startTime = frame / fps;
-    frame = next;
-    return { ...clip, output, startTime };
-  });
-}
-
-function framing(clip, width, height) {
+export function framing(clip, width, height, transparent = false) {
   const { source, fill, align = 50 } = clip;
   const factor = (fill ? Math.max : Math.min)(width / source.width, height / source.height);
   const [w, h] = [source.width, source.height].map((size) => Math.max(2, Math.round(size * factor / 2) * 2));
@@ -83,10 +70,11 @@ function framing(clip, width, height) {
       : 'crop=iw:ih*' + height / h + ':0:(ih-oh)*' + x;
     return [crop, `scale=${width}:${height}`];
   }
+  if (transparent) return [`scale=${w}:${h}`, 'format=yuva420p', `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=black@0`];
   return [`scale=${w}:${h}`, `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`];
 }
 
-function audioTempo(rate) {
+export function audioTempo(rate) {
   const factors = [];
   while (rate < .5) {
     factors.push(.5);

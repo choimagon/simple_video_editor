@@ -8,7 +8,9 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { safeInput, videoMetadata, outputSize, settingsFor, planClips, validClip, clipArgs, concatArgs } from './public/media-tools.mjs';
+import { safeInput, videoMetadata, settingsFor, concatArgs } from './public/media-tools.mjs';
+
+import { canvasSize, planMovie, partArgs, validLayer } from './public/composition.mjs';
 
 const directory = dirname(fileURLToPath(import.meta.url));
 const workspace = mkdtempSync(join(tmpdir(), 'cutroom-'));
@@ -184,18 +186,26 @@ async function importMedia(req, res) {
 async function exportMovie(job, clips) {
   const folder = join(workspace, job.id);
   const { settings, controller: { signal } } = job;
-  const first = clips[0].source;
-  const [width, height] = outputSize(first.width, first.height, settings);
+  const [width, height] = job.size;
   const total = clips.reduce((duration, clip) => duration + clip.output, 0);
   const list = [];
   let rendered = 0;
   try {
     await mkdir(folder);
+    const imagePaths = [];
+    for (const [index, data] of job.images) {
+      signal.throwIfAborted();
+      const file = join(folder, 'image-' + index + '.png');
+      imagePaths.push(file);
+      await writeFile(file, data);
+    }
+    job.images.clear();
+    const pathFor = c => c.shape ? join(folder, 'image-' + c.image + '.png') : c.source.original;
     for (const [index, clip] of clips.entries()) {
-      const { source, output } = clip;
+      const { output } = clip;
       const filename = `part-${index}.mkv`;
       signal.throwIfAborted();
-      await ffmpeg(clipArgs(clip, source.original, width, height, join(folder, filename), settings), (seconds) => {
+      await ffmpeg(partArgs(clip, width, height, pathFor, join(folder, filename), settings), (seconds) => {
         if (Number.isFinite(seconds)) job.progress = Math.max(job.progress, .96 * (rendered + Math.min(output, seconds)) / total);
       }, signal);
       list.push(`file '${filename}'\nduration ${output.toFixed(6)}`);
@@ -206,11 +216,15 @@ async function exportMovie(job, clips) {
     await writeFile(playlist, list.join('\n') + '\n');
     job.file = join(folder, 'cutroom.mp4');
     await ffmpeg(concatArgs(playlist, job.file, settings), null, signal);
-    await Promise.all([...clips.map((_, index) => rm(join(folder, `part-${index}.mkv`))), rm(playlist)]);
+    await Promise.all([
+      ...clips.map((_, index) => rm(join(folder, `part-${index}.mkv`))),
+      ...imagePaths.map(file => rm(file)), rm(playlist),
+    ]);
     signal.throwIfAborted();
     job.state = 'done';
     job.progress = 1;
   } catch (error) {
+    job.images.clear();
     if (signal.aborted) {
       job.state = 'cancelled';
       await rm(folder, { recursive: true, force: true }).catch(() => {});
@@ -227,7 +241,7 @@ async function readJson(req) {
   let body = '';
   for await (const chunk of req) {
     body += chunk;
-    if (body.length > 100_000) throw new RequestError(413, '요청이 너무 커요.');
+    if (body.length > 32 * 1024 ** 2) throw new RequestError(413, '요청이 너무 커요.');
   }
   try {
     return JSON.parse(body);
@@ -242,28 +256,38 @@ async function startExport(req, res) {
     throw new RequestError(400, '내보낼 클립을 1개 이상, 300개 이하로 추가해 주세요.');
   }
   const settings = settingsFor(data.settings);
-  const clips = data.clips.map((clip) => {
+  const images = new Map();
+  const clips = data.clips.map((clip, index) => {
     const source = sources.get(clip?.assetId);
-    if (!source) throw new RequestError(404, '원본 영상이 없어요. 다시 불러와 주세요.');
-    if (!validClip(clip, source.duration)) throw new RequestError(400, '클립의 구간과 설정을 확인해 주세요.');
-    const { start, end, rate, volume, fill, align } = clip;
-    return { source, start, end, rate, volume, fill, align };
+    if (!clip?.shape && !source) throw new RequestError(404, '원본 영상이 없어요. 다시 불러와 주세요.');
+    if (!validLayer(clip, source?.duration)) throw new RequestError(400, '클립의 구간과 설정을 확인해 주세요.');
+    if (clip.shape) {
+      if (typeof clip.png !== 'string') throw new RequestError(400, '도형 이미지가 없어요.');
+      const bytes = Buffer.from(clip.png, 'base64');
+      if (bytes.length < 24 || bytes.toString('hex', 0, 8) !== '89504e470d0a1a0a'
+        || bytes.readUInt32BE(16) * bytes.readUInt32BE(20) > 33554432) {
+        throw new RequestError(400, '도형 이미지가 잘못됐어요.');
+      }
+      images.set(index, bytes);
+    }
+    const { png, ...edit } = clip;
+    return { ...edit, source, image: index };
   });
   if ([...exports.values()].some((job) => job.state === 'running')) {
     throw new RequestError(409, '이미 영상을 내보내는 중이에요.');
   }
   const name = mediaName(data.name || 'cutroom.mp4');
-  const job = { id: randomUUID(), state: 'running', progress: 0, controller: new AbortController(), settings, name };
+  const job = { id: randomUUID(), state: 'running', progress: 0, controller: new AbortController(), settings, name, images, size: canvasSize(clips, settings) };
   exports.set(job.id, job);
   json(res, 202, { id: job.id });
-  void exportMovie(job, planClips(clips, settings.fps));
+  void exportMovie(job, planMovie(clips, settings.fps));
 }
 
 const staticPages = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
-  ...['project', 'media-tools', 'timeline-media'].map((file) => [`/${file}.mjs`, [`${file}.mjs`, 'application/javascript; charset=utf-8']]),
+  ...['project', 'media-tools', 'timeline-media', 'composition', 'scene'].map((file) => [`/${file}.mjs`, [`${file}.mjs`, 'application/javascript; charset=utf-8']]),
   ['/app.js', ['app.js', 'application/javascript; charset=utf-8']],
 ]);
 

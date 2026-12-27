@@ -1,9 +1,16 @@
+import { canvasSize, fullBox, layout, maxTracks, planMovie, shapeLimit, shapes } from './composition.mjs';
+import { createScene, graphicPng } from './scene.mjs';
 import { fileKey, projectHash, readProject, cacheFile, recallFile, forgetFiles } from './project.mjs';
-import { defaultSettings, outputSize, planClips } from './media-tools.mjs';
+import { defaultSettings } from './media-tools.mjs';
 import { resetFrames, filmstrip, analyseAudio, waveform, findSilences } from './timeline-media.mjs';
 
 const byId = (id) => document.getElementById(id);
-const video = byId('preview');
+const scene = createScene(byId('preview-frame'), message => { stopPlayback(); notify(message); });
+const rowHeight = 68;
+let muted = false;
+let targetLane = 0;
+let lastTick = 0;
+let synchronized = false;
 const track = byId('track');
 const ruler = byId('ruler');
 const timeline = byId('timeline-content');
@@ -37,10 +44,6 @@ let scale = 75;
 let selected = null;
 let position = 0;
 let playing = false;
-let active = null;
-let loadedAsset = null;
-let pendingCue = null;
-let cueSerial = 0;
 let dragClip = null;
 let trimDrag = null;
 let scrubbing = false;
@@ -70,19 +73,19 @@ function notify(message) {
 
 function saveNow() {
   clearTimeout(saveTimer);
-  if (restoring || !media.size) return;
+  if (restoring) return;
   const hash = projectHash({ media, clips, selected, position, settings });
   if (hash !== location.hash) {
-    window.history.replaceState(null, '', hash);
+    window.history.replaceState(null, '', hash || location.pathname + location.search);
     if (location.hash !== hash) throw new Error('주소를 갱신하지 못했어요.');
   }
   lastHash = hash;
-  byId('save-state').textContent = '주소에 저장됨';
+  byId('save-state').textContent = hash ? '주소에 저장됨' : '새 프로젝트';
   byId('save-state').classList.remove('warning');
 }
 
 function persist(immediate = false) {
-  if (restoring || !media.size) return;
+  if (restoring) return;
   // Avoid browser history rate limits during scrubbing and trim gestures.
   if (!immediate && (scrubbing || trimDrag || repeatingStep || (uploading && uploadQueue.length))) {
     clearTimeout(saveTimer);
@@ -102,7 +105,7 @@ function persist(immediate = false) {
 }
 
 function snapshot() {
-  return { clips: clips.map((clip) => ({ ...clip })), selected, position, settings: { ...settings } };
+  return { clips: clips.map((clip) => ({ ...clip })), selected, position, targetLane, settings: { ...settings } };
 }
 
 function remember() {
@@ -115,12 +118,22 @@ function selectedSegment() {
   return segments.find((segment) => segment.clip.id === selected);
 }
 
+function inView(time) {
+  const t = time >= total ? Math.max(0, total - .000001) : time;
+  return segments.filter(s => t >= s.start && t < s.end);
+}
+
 function atTime(time) {
-  return segments.find((segment) => time < segment.end) || segments.at(-1);
+  const visible = inView(time);
+  return visible.find(s => s.clip.id === selected) || visible.sort((a, b) => b.lane - a.lane)[0];
+}
+
+function sourceDuration(clip) {
+  return clip.shape ? shapeLimit : media.get(clip.assetId).duration;
 }
 
 function minLength(clip) {
-  return Math.min(.04, media.get(clip.assetId).duration);
+  return Math.min(.04, sourceDuration(clip));
 }
 
 function insideTrim(segment, time) {
@@ -131,35 +144,145 @@ function sourcePosition(segment) {
   return clamp(segment.clip.start + (position - segment.start) * segment.clip.rate, segment.clip.start, segment.clip.end);
 }
 
+function trackCount() {
+  return Math.max(settings.tracks || 1, ...clips.map(c => c.lane + 1));
+}
+
+function dimensions() {
+  return canvasSize(clips, settings, c => media.get(c.assetId));
+}
+
 function computeTimeline() {
-  total = clips.reduce((sum, clip) => sum + segmentLength(clip), 0);
+  segments = layout(clips);
+  total = Math.max(0, ...segments.map(s => s.end));
   const viewportWidth = scroll.clientWidth || 650;
   scale = Math.min(zoom * Math.min(105, Math.max(18, (viewportWidth - 35) / Math.max(total, 10))), 150000 / Math.max(total, 1));
-  let start = 0;
-  let x = startOffset;
-  segments = clips.map((clip) => {
-    const duration = segmentLength(clip);
-    const width = Math.max(19, duration * scale);
-    const segment = { clip, start, end: start + duration, x, width };
-    start += duration;
-    x += width;
-    return segment;
-  });
-  timeline.style.width = `${Math.max(viewportWidth, Math.ceil(x + startOffset * 2))}px`;
+  for (const s of segments) {
+    s.x = xAt(s.start);
+    s.width = Math.max(3, (s.end - s.start) * scale);
+  }
+  timeline.style.width = `${Math.max(viewportWidth, Math.ceil(xAt(total) + 2 * startOffset))}px`;
+  const count = trackCount();
+  targetLane = clamp(targetLane, 0, count - 1);
+  timeline.style.height = 32 + count * rowHeight + 'px';
+  track.style.height = count * rowHeight + 'px';
+  byId('lane-labels').style.height = count * rowHeight + 'px';
+  document.querySelector('.workspace').classList.toggle('multiple', count > 1);
 }
 
-function xAt(time) {
-  const segment = atTime(time);
-  if (!segment) return startOffset + time * scale;
-  if (time > total) return segment.x + segment.width + (time - total) * scale;
-  return segment.x + segment.width * (time - segment.start) / (segment.end - segment.start);
+const xAt = time => startOffset + time * scale;
+const timeAt = x => clamp((x - startOffset) / scale, 0, total);
+const laneTop = lane => (trackCount() - 1 - lane) * rowHeight;
+
+function revealLane(lane) {
+  const top = laneTop(lane);
+  if (top < scroll.scrollTop) scroll.scrollTop = top;
+  else if (top + rowHeight + 32 > scroll.scrollTop + scroll.clientHeight) {
+    scroll.scrollTop = top + rowHeight + 32 - scroll.clientHeight;
+  }
 }
 
-function timeAt(x) {
-  if (x <= startOffset) return 0;
-  const segment = segments.find((part) => x < part.x + part.width);
-  if (!segment) return total;
-  return segment.start + (x - segment.x) / segment.width * (segment.end - segment.start);
+function renderLanes() {
+  const labels = [];
+  const lanes = [];
+  const options = [];
+  const count = trackCount();
+  for (let lane = count - 1; lane >= 0; lane--) {
+    const row = document.createElement('div');
+    row.className = 'lane';
+    row.dataset.lane = lane;
+    if (lane === targetLane) row.classList.add('target');
+    const label = document.createElement('div');
+    label.className = 'lane-label' + (targetLane === lane ? ' target' : '');
+    const button = (name, title, fn, disabled = false) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = name;
+      b.title = title;
+      b.setAttribute('aria-label', title);
+      b.disabled = disabled;
+      b.addEventListener('click', fn);
+      label.append(b);
+      return b;
+    };
+    const used = segments.some(s => s.lane === lane);
+    button('V' + (lane + 1), `트랙 ${lane + 1}에 추가하기`, () => {
+      targetLane = lane;
+      renderTrack();
+      notify(`원본 영상을 누르면 V${lane + 1}에 추가돼요.`);
+    }).className = 'lane-name';
+    button('↑', '트랙을 위로', () => swapLanes(lane, lane + 1), lane === count - 1);
+    button('↓', '트랙을 아래로', () => swapLanes(lane, lane - 1), lane === 0);
+    if (!used && count > 1) {
+      button('×', '빈 트랙 삭제', () => deleteLane(lane));
+      row.textContent = '클립을 이곳으로 드래그하세요';
+    }
+    labels.push(label);
+    lanes.push(row);
+    options.push(new Option('V' + (lane + 1), String(lane)));
+  }
+  if (count < maxTracks) options.push(new Option('＋ 새 트랙', String(count)));
+  byId('library-hint').textContent = `원본을 누르면 V${targetLane + 1}에 추가돼요. 원하는 트랙에 직접 끌어 놓을 수도 있어요.`;
+  byId('lane').replaceChildren(...options);
+  byId('lane').value = selectedSegment()?.lane ?? targetLane;
+  byId('lane-labels').replaceChildren(...labels);
+  byId('add-track').disabled = count >= maxTracks;
+  track.replaceChildren(...lanes);
+}
+
+scroll.addEventListener('scroll', () => {
+  byId('lane-labels').style.transform = `translateY(${-scroll.scrollTop}px)`;
+});
+
+function dropPoint(event) {
+  const rect = track.getBoundingClientRect();
+  const lane = clamp(trackCount() - 1 - Math.floor((event.clientY - rect.top) / rowHeight), 0, trackCount() - 1);
+  const offset = Math.max(0, (event.clientX - rect.left - startOffset) / scale - dragClip.grab);
+  const marks = [0, position, ...segments.filter(s => s.clip.id !== dragClip.id).flatMap(s => [s.start, s.end])];
+  const closest = marks.reduce((a, b) => Math.abs(b - offset) < Math.abs(a - offset) ? b : a);
+  return { lane, offset: Math.abs(closest - offset) * scale < 8 ? closest : Math.round(offset * settings.fps) / settings.fps };
+}
+
+track.addEventListener('dragover', event => {
+  if (!dragClip) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = dragClip.asset ? 'copy' : 'move';
+  const { lane, offset } = dropPoint(event);
+  let hint = byId('drop-hint');
+  if (!hint) {
+    hint = document.createElement('div');
+    hint.id = 'drop-hint';
+    track.append(hint);
+  }
+  hint.style.left = xAt(offset) + 'px';
+  hint.style.top = laneTop(lane) + 'px';
+  hint.textContent = 'V' + (lane + 1) + ' · ' + clock(offset);
+});
+
+track.addEventListener('drop', event => {
+  if (!dragClip) return;
+  event.preventDefault();
+  const { lane, offset } = dropPoint(event);
+  const { id, asset } = dragClip;
+  const target = event.target.closest('.clip');
+  const from = clips.findIndex(c => c.id === id);
+  clearDrag();
+  if (asset) return appendClip(asset, lane, offset);
+  if (from < 0) return;
+  if (lane === 0 && clips[from].lane === 0 && target && target.dataset.id !== id) {
+    const index = clips.findIndex(c => c.id === target.dataset.id);
+    const rect = target.getBoundingClientRect();
+    const after = event.clientX > rect.left + rect.width / 2;
+    const to = index + Number(after) - Number(from < index);
+    return moveClip(from, to);
+  }
+  placeClip(clips[from], lane, offset);
+});
+
+function clearDrag() {
+  dragClip = null;
+  byId('drop-hint')?.remove();
+  track.querySelector('.dragged')?.classList.remove('dragged');
 }
 
 function thumbnail(asset, className) {
@@ -194,12 +317,21 @@ function renderLibrary() {
     plus.className = 'icon plus';
     plus.setAttribute('aria-hidden', 'true');
     button.append(info, plus);
+    if (!asset.missing) {
+      button.draggable = true;
+      button.addEventListener('dragstart', event => {
+        dragClip = { asset, grab: 0 };
+        event.dataTransfer.effectAllowed = 'copy';
+        event.dataTransfer.setData('text/plain', asset.name);
+      });
+      button.addEventListener('dragend', clearDrag);
+    }
     button.addEventListener('click', () => asset.missing ? chooseMissing() : appendClip(asset));
     return button;
   });
   byId('assets').replaceChildren(...cards);
   byId('media-count').textContent = cards.length;
-  byId('copy-link').disabled = restoring || !cards.length;
+  byId('copy-link').disabled = restoring || (!media.size && !clips.length);
   const count = [...media.values()].filter((asset) => asset.missing).length;
   byId('reconnect').hidden = !count || restoring;
   byId('reconnect').textContent = `원본 ${count}개 다시 연결`;
@@ -232,12 +364,19 @@ function renderRuler() {
 
 function renderTrack() {
   resetFrames();
+  renderLanes();
   const cards = segments.map((segment) => {
     const { clip, x, width } = segment;
-    const asset = media.get(clip.assetId);
+    const asset = clip.shape ? { name: clip.text || shapes[clip.shape] } : media.get(clip.assetId);
     const element = document.createElement('div');
     element.className = `clip${selected === clip.id ? ' selected' : ''}`;
     element.dataset.id = clip.id;
+    element.dataset.track = segment.lane;
+    element.style.top = laneTop(segment.lane) + 5 + 'px';
+    if (clip.shape) {
+      element.classList.add('graphic');
+      element.style.setProperty('--graphic', clip.shape === 'text' ? '#315984' : clip.color);
+    }
     element.style.left = `${x}px`;
     element.style.width = `${width - 1}px`;
     const click = document.createElement('button');
@@ -248,15 +387,16 @@ function renderTrack() {
     click.setAttribute('aria-pressed', String(clip.id === selected));
     const strip = document.createElement('span');
     strip.className = 'clip-strip';
-    filmstrip(strip, asset, clip, width);
+    if (clip.shape) strip.textContent = shapes[clip.shape];
+    else filmstrip(strip, asset, clip, width);
     if (asset.missing) element.classList.add('missing');
     if (asset.peaks) element.classList.add('has-wave');
     const caption = document.createElement('span');
     caption.className = 'clip-caption';
     const name = document.createElement('strong');
-    name.textContent = displayName(asset.name);
+    name.textContent = clip.shape ? asset.name : displayName(asset.name);
     const rate = document.createElement('span');
-    rate.textContent = [clip.volume === 0 ? '음소거' : '', clip.rate === 1 ? '' : `${clip.rate}×`].filter(Boolean).join(' · ');
+    rate.textContent = clip.shape ? '' : [clip.volume === 0 ? '음소거' : '', clip.rate === 1 ? '' : `${clip.rate}×`].filter(Boolean).join(' · ');
     caption.append(name, rate);
     click.append(strip, caption);
     if (asset.peaks) click.append(waveform(clip, asset.peaks, width));
@@ -269,35 +409,13 @@ function renderTrack() {
       if (focused) track.querySelector(`[data-id="${clip.id}"] .clip-main`)?.focus();
     });
     click.addEventListener('dragstart', (event) => {
-      dragClip = clip.id;
+      stopPlayback();
+      dragClip = { id: clip.id, grab: (event.clientX - element.getBoundingClientRect().left) / scale };
       element.classList.add('dragged');
       event.dataTransfer.effectAllowed = 'move';
       event.dataTransfer.setData('text/plain', clip.id);
     });
     click.addEventListener('dragend', clearDrag);
-    element.addEventListener('dragover', (event) => {
-      if (!dragClip || dragClip === clip.id) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = 'move';
-      const rect = element.getBoundingClientRect();
-      const after = event.clientX > rect.left + rect.width / 2;
-      element.classList.toggle('insert-right', after);
-      element.classList.toggle('insert-left', !after);
-    });
-    element.addEventListener('dragleave', (event) => {
-      if (!element.contains(event.relatedTarget)) element.classList.remove('insert-left', 'insert-right');
-    });
-    element.addEventListener('drop', (event) => {
-      if (!dragClip || dragClip === clip.id) return;
-      event.preventDefault();
-      const from = clips.findIndex((item) => item.id === dragClip);
-      const target = clips.findIndex((item) => item.id === clip.id);
-      const rect = element.getBoundingClientRect();
-      const after = event.clientX > rect.left + rect.width / 2;
-      const destination = target + Number(after) - Number(from < target);
-      clearDrag();
-      moveClip(from, destination);
-    });
     element.append(click);
     for (const edge of ['left', 'right']) {
       const handle = document.createElement('button');
@@ -319,7 +437,7 @@ function renderTrack() {
     }
     return element;
   });
-  track.replaceChildren(...cards);
+  track.append(...cards);
   byId('timeline-empty').hidden = !!clips.length;
   byId('clip-count').textContent = clips.length;
   byId('total-status').textContent = clips.length ? `클립 ${clips.length}개 · ${clock(total)}` : '클립 0개';
@@ -331,6 +449,13 @@ function renderInspector() {
   byId('inspector-body').hidden = !segment;
   if (!segment) return;
   const { clip } = segment;
+  placementControls(segment);
+  byId('clip-length').textContent = clock(segmentLength(clip));
+  if (clip.shape) {
+    byId('selected-name').textContent = shapes[clip.shape];
+    byId('selected-name').title = shapes[clip.shape];
+    return;
+  }
   const asset = media.get(clip.assetId);
   byId('selected-name').textContent = asset.name;
   byId('selected-name').title = asset.name;
@@ -343,7 +468,6 @@ function renderInspector() {
   for (const button of byId('speeds').querySelectorAll('button')) {
     button.setAttribute('aria-pressed', String(Number(button.dataset.rate) === clip.rate));
   }
-  byId('clip-length').textContent = clock(segmentLength(clip));
   byId('volume').value = Math.round(clip.volume * 100);
   byId('volume-label').textContent = clip.volume ? byId('volume').value + '%' : '음소거';
   byId('volume').disabled = !asset.hasAudio;
@@ -363,11 +487,10 @@ function renderAudioHint(asset) {
 }
 
 function sizePreview() {
-  const asset = media.get(clips[0]?.assetId);
-  if (!asset) return;
+  if (!clips.length) return;
   const stage = byId('stage');
   const frame = byId('preview-frame');
-  const [w, h] = outputSize(asset.width, asset.height, settings);
+  const [w, h] = dimensions();
   const aspect = w / h;
   const width = Math.min(stage.clientWidth, stage.clientHeight * aspect);
   frame.style.width = `${width}px`;
@@ -399,9 +522,12 @@ function canSplit() {
 
 function refreshTransport(follow = false) {
   const hasVideo = !!clips.length;
-  const missing = media.get(atTime(position)?.clip.assetId)?.missing;
+  const missing = inView(position).some(s => media.get(s.clip.assetId)?.missing);
   const segment = selectedSegment();
-  const index = clips.findIndex((clip) => clip.id === selected);
+  const row = segments.filter(s => s.lane === segment?.lane);
+  const index = row.indexOf(segment);
+  byId('copy-link').disabled = restoring || (!media.size && !clips.length && !settings.tracks);
+  byId('overlay').disabled = !segment || !!segment.clip.shape || !segments.some(s => !s.clip.shape && s !== segment);
   byId('viewer-empty').hidden = hasVideo;
   byId('preview-frame').hidden = !hasVideo;
   byId('playhead').hidden = !hasVideo;
@@ -413,16 +539,16 @@ function refreshTransport(follow = false) {
   byId('play').setAttribute('aria-label', playing ? '일시 정지' : '재생');
   byId('play').querySelector('.play').classList.toggle('pause', playing);
   byId('mute').disabled = !hasVideo;
-  byId('mute').setAttribute('aria-label', video.muted ? '미리보기 음소거 해제' : '미리보기 음소거');
-  byId('mute').querySelector('.volume').classList.toggle('muted', video.muted);
-  byId('export').disabled = !hasVideo || uploading || restoring || clips.some((clip) => media.get(clip.assetId).missing);
+  byId('mute').setAttribute('aria-label', muted ? '미리보기 음소거 해제' : '미리보기 음소거');
+  byId('mute').querySelector('.volume').classList.toggle('muted', muted);
+  byId('export').disabled = !hasVideo || uploading || restoring || clips.some((clip) => media.get(clip.assetId)?.missing);
   byId('previous').disabled = !hasVideo || position < .001;
   byId('next').disabled = !hasVideo || position > total - .001;
   byId('undo').disabled = !history.length;
   byId('redo').disabled = !future.length;
   byId('split').disabled = !canSplit();
   byId('move-left').disabled = index <= 0;
-  byId('move-right').disabled = index < 0 || index >= clips.length - 1;
+  byId('move-right').disabled = index < 0 || index >= row.length - 1;
   byId('remove').disabled = !segment;
   if (segment) {
     const hasPosition = insideTrim(segment, position);
@@ -437,70 +563,30 @@ function refreshTransport(follow = false) {
   }
 }
 
-function applyCue() {
-  if (!pendingCue || video.readyState < 1) return;
-  const { time, rate, serial } = pendingCue;
-  pendingCue = null;
-  video.playbackRate = heldShiftKeys.size ? 2 : rate;
-  if (Math.abs(video.currentTime - time) > .001) video.currentTime = time;
-  byId('preview-note').hidden = true;
-  if (playing) {
-    video.play().catch((error) => {
-      if (serial !== cueSerial || !playing || error.name === 'AbortError') return;
-      stopPlayback();
-      notify('미리보기를 재생할 수 없어요.');
-    });
-  }
-}
-
 function updatePreviewRate() {
   const boosted = heldShiftKeys.size > 0 && clips.length > 0;
   const label = byId('preview-mode');
   label.textContent = boosted ? '미리보기 2×' : '전체 시퀀스';
   label.classList.toggle('boosted', boosted);
-  const clip = clips.find((item) => item.id === active);
-  if (clip && !pendingCue) video.playbackRate = boosted ? 2 : clip.rate;
+  cue();
 }
 
-function cue() {
-  const segment = atTime(position);
-  if (!segment) {
-    video.pause();
-    if (loadedAsset) {
-      video.removeAttribute('src');
-      video.load();
-    }
-    loadedAsset = active = pendingCue = null;
-    byId('preview-note').hidden = true;
-    updatePreviewRate();
-    return;
+function cue(seek = true) {
+  const layers = inView(position);
+  const missing = layers.map(s => media.get(s.clip.assetId)).find(asset => asset?.missing);
+  if (missing && playing) stopPlayback();
+  const note = byId('preview-note');
+  note.hidden = !missing;
+  if (missing) note.textContent = `${missing.name} · 원본을 다시 선택하세요.`;
+  const ready = scene.sync({
+    layers, media, size: dimensions(), position, selected, playing, muted, seek,
+    speed: heldShiftKeys.size ? 2 : 1,
+  });
+  if (seek) {
+    lastTick = performance.now();
+    synchronized = ready;
   }
-  const { assetId, volume, fill, align } = segment.clip;
-  const asset = media.get(assetId);
-  video.volume = volume;
-  video.style.objectFit = fill ? 'cover' : 'contain';
-  video.style.objectPosition = `${align}% ${align}%`;
-  video.hidden = !!asset.missing;
-  if (asset.missing) {
-    stopPlayback();
-    loadedAsset = active = pendingCue = null;
-    video.removeAttribute('src');
-    video.load();
-    byId('preview-note').textContent = `${asset.name} · 원본을 다시 선택하세요.`;
-    byId('preview-note').hidden = false;
-    return;
-  }
-  active = segment.clip.id;
-  pendingCue = { time: sourcePosition(segment), rate: segment.clip.rate, serial: ++cueSerial };
-  if (assetId !== loadedAsset) {
-    loadedAsset = assetId;
-    video.pause();
-    byId('preview-note').textContent = '영상을 불러오는 중…';
-    byId('preview-note').hidden = false;
-    video.src = asset.videoUrl;
-    video.load();
-  }
-  applyCue();
+  return ready;
 }
 
 function setPosition(time, selection, follow = false) {
@@ -518,12 +604,14 @@ function setPosition(time, selection, follow = false) {
 
 function stopPlayback() {
   playing = false;
-  video.pause();
+  scene.pause();
+  byId('preview-frame').querySelectorAll('.scene-layer').forEach(node =>
+    node.classList.toggle('editable', node.dataset.layer === selected));
   refreshTransport();
 }
 
 function togglePlayback() {
-  if (!clips.length) return;
+  if (!clips.length || byId('play').disabled) return;
   if (playing) {
     stopPlayback();
     persist();
@@ -535,46 +623,26 @@ function togglePlayback() {
   refreshTransport(true);
 }
 
-function advance() {
-  const index = clips.findIndex((clip) => clip.id === active);
-  if (index < 0) return;
-  position = segments[index].end;
-  if (index < segments.length - 1) {
-    selected = segments[index + 1].clip.id;
-    renderTrack();
-    renderInspector();
-    cue();
-  } else {
-    stopPlayback();
-    video.currentTime = Math.max(segments[index].clip.start, segments[index].clip.end - .001);
-    persist();
-  }
-  refreshTransport(true);
-}
-
-function playbackFrame() {
-  if (playing && !pendingCue && !video.seeking && !video.paused) {
-    const segment = segments.find((item) => item.clip.id === active);
-    if (segment) {
-      if (video.currentTime >= segment.clip.end - .002) {
-        advance();
-      } else {
-        position = segment.start + clamp((video.currentTime - segment.clip.start) / segment.clip.rate, 0, segment.end - segment.start);
-        refreshTransport(true);
-      }
+function playbackFrame(now) {
+  if (playing) {
+    if (synchronized) position = clamp(position + Math.max(0, now - lastTick) / 1000 * (heldShiftKeys.size ? 2 : 1), 0, total);
+    lastTick = now;
+    const next = atTime(position)?.clip.id ?? null;
+    if (next !== selected) {
+      selected = next;
+      renderTrack();
+      renderInspector();
     }
+    synchronized = cue(false);
+    if (position >= total) {
+      stopPlayback();
+      cue();
+      persist();
+    }
+    refreshTransport(true);
   }
   requestAnimationFrame(playbackFrame);
 }
-
-video.addEventListener('loadedmetadata', applyCue);
-video.addEventListener('ended', () => { if (playing) advance(); });
-video.addEventListener('error', () => {
-  if (!loadedAsset) return;
-  stopPlayback();
-  byId('preview-note').textContent = '미리보기를 열 수 없어요.';
-  byId('preview-note').hidden = false;
-});
 
 function commit(anchorId, anchorTime, sampleEnd = false) {
   computeTimeline();
@@ -590,17 +658,82 @@ function commit(anchorId, anchorTime, sampleEnd = false) {
   persist();
 }
 
-function appendClip(asset, saveHistory = true) {
-  if (clips.length >= 300) {
-    notify('타임라인에는 클립을 최대 300개 추가할 수 있어요.');
-    return;
-  }
-  if (saveHistory) remember();
+function createLane() {
+  if (trackCount() >= maxTracks) return notify('트랙은 최대 300개까지 추가할 수 있어요.');
   stopPlayback();
-  const clip = { id: clipId(), assetId: asset.id, start: 0, end: asset.duration, rate: 1, volume: 1, fill: false, align: 50 };
-  clips.push(clip);
+  remember();
+  targetLane = trackCount();
+  settings.tracks = targetLane + 1;
+  commit();
+  revealLane(targetLane);
+  notify(`V${targetLane + 1}을 추가했어요. 클립을 옮기거나 원본 영상을 누르세요.`);
+}
+
+function swapLanes(a, b) {
+  stopPlayback();
+  remember();
+  for (const clip of clips) {
+    if (clip.lane === a) clip.lane = b;
+    else if (clip.lane === b) clip.lane = a;
+  }
+  if (targetLane === a) targetLane = b;
+  else if (targetLane === b) targetLane = a;
+  commit();
+  revealLane(b);
+}
+
+function deleteLane(lane) {
+  if (clips.some(c => c.lane === lane) || trackCount() <= 1) return;
+  stopPlayback();
+  remember();
+  settings.tracks = trackCount() - 1;
+  for (const clip of clips) if (clip.lane > lane) clip.lane--;
+  if (targetLane >= lane) targetLane = Math.max(0, targetLane - 1);
+  commit();
+}
+
+function insertAt(clip, lane, offset) {
+  const before = segments.find(s => s.lane === lane && s.clip !== clip && offset != null && s.start >= offset - .000001);
+  const index = clips.indexOf(clip);
+  if (index >= 0) clips.splice(index, 1);
+  clip.lane = lane;
+  clip.offset = offset;
+  clips.splice(before ? clips.indexOf(before.clip) : clips.length, 0, clip);
+  if (lane >= (settings.tracks || 1)) settings.tracks = lane + 1;
   selected = clip.id;
+}
+
+function pip(clip) {
+  const asset = media.get(clip.assetId);
+  const [w, h] = dimensions();
+  const ratio = asset ? asset.width * h / (asset.height * w) : clip.w / clip.h;
+  clip.w = clamp(Math.min(.36, .43 * ratio), .02, 1);
+  clip.h = clamp(clip.w / ratio, .02, .43);
+  clip.x = .965 - clip.w;
+  clip.y = .945 - clip.h;
+  clip.fill = false;
+}
+
+function placeClip(clip, lane, offset, small = true) {
+  if (lane < 0 || lane >= maxTracks) return;
+  stopPlayback();
+  remember();
+  const wasBase = clip.lane === 0;
+  insertAt(clip, lane, offset);
+  if (small && wasBase && lane > 0 && !clip.shape && clip.w === 1 && clip.h === 1) pip(clip);
+  commit(clip.id, clip.start);
+  revealLane(lane);
+}
+
+function appendClip(asset, lane = targetLane, offset = lane === 0 ? null : position) {
+  if (clips.length >= 300) return notify('타임라인에는 클립을 최대 300개 추가할 수 있어요.');
+  remember();
+  stopPlayback();
+  const clip = { id: clipId(), assetId: asset.id, start: 0, end: asset.duration, rate: 1, volume: 1, fill: false, align: 50, ...fullBox };
+  insertAt(clip, lane, offset);
+  if (lane > 0 && clips.length > 1) pip(clip);
   commit(clip.id, 0);
+  revealLane(lane);
 }
 
 function moveClip(from, to) {
@@ -613,21 +746,287 @@ function moveClip(from, to) {
   commit(clip.id, clip.start);
 }
 
-function clearDrag() {
-  dragClip = null;
-  for (const element of track.children) element.classList.remove('dragged', 'insert-left', 'insert-right');
+function shiftClip(direction) {
+  const segment = selectedSegment();
+  const lane = segments.filter(s => s.lane === segment.lane);
+  const other = lane[lane.indexOf(segment) + direction];
+  if (!other) return;
+  const a = clips.indexOf(segment.clip);
+  const b = clips.indexOf(other.clip);
+  remember();
+  stopPlayback();
+  [clips[a], clips[b]] = [clips[b], clips[a]];
+  [clips[a].offset, clips[b].offset] = [clips[b].offset, clips[a].offset];
+  commit(selected, segment.clip.start);
 }
 
 function removeClip() {
-  const index = clips.findIndex((item) => item.id === selected);
+  const index = clips.findIndex(item => item.id === selected);
   if (index < 0) return;
   remember();
   stopPlayback();
+  const lane = clips[index].lane;
   clips.splice(index, 1);
-  const next = clips[Math.min(index, clips.length - 1)];
-  selected = next?.id ?? null;
-  commit(selected, next?.start || 0);
+  computeTimeline();
+  position = clamp(position, 0, total);
+  const next = atTime(position) ?? segments.find(s => s.lane === lane) ?? segments[0];
+  selected = next?.clip.id ?? null;
+  if (next && !insideTrim(next, position)) position = next.start;
+  commit();
 }
+
+function freeLane(from, start, duration, ignore = null) {
+  let lane = from;
+  while (lane < maxTracks && segments.some(s => s.clip !== ignore && s.lane === lane && s.start < start + duration && start < s.end)) lane++;
+  return lane;
+}
+
+function underlay(segment) {
+  const others = segments.filter(s => !s.clip.shape && s !== segment);
+  const below = others.filter(s => s.lane < segment.lane && s.start <= segment.start && segment.start < s.end);
+  return below.sort((a, b) => b.lane - a.lane)[0] ?? others.filter(s => s.start < segment.start).at(-1) ?? others[0];
+}
+
+function overlap() {
+  const segment = selectedSegment();
+  const base = underlay(segment);
+  if (!base) return;
+  const at = base.start > segment.start && base.lane === segment.lane ? segment.start : base.start;
+  const lane = freeLane(base.lane + 1, at, segmentLength(segment.clip), segment.clip);
+  if (lane >= maxTracks) return notify('사용 가능한 트랙이 없어요.');
+  stopPlayback();
+  remember();
+  insertAt(segment.clip, lane, at);
+  pip(segment.clip);
+  commit(selected, segment.clip.start);
+  revealLane(lane);
+}
+
+function applyLayout(mode) {
+  const segment = selectedSegment();
+  if (!segment || mode === 'manual') return;
+  const { clip } = segment;
+  if (mode === 'pip' && !clip.shape && underlay(segment) &&
+    !segments.some(s => s.lane < clip.lane && !s.clip.shape && s.start < segment.end && s.end > segment.start)) {
+    return overlap();
+  }
+  const pair = mode === 'side' || mode === 'stack';
+  const base = pair ? underlay(segment) : null;
+  if (pair && !base) {
+    byId('layout').value = 'manual';
+    return notify('분할할 영상을 하나 더 추가해 주세요.');
+  }
+  stopPlayback();
+  const activeTogether = base && base.lane !== clip.lane && segment.start < base.end && base.start < segment.end;
+  let lane = clip.lane;
+  if (pair && !activeTogether) {
+    lane = freeLane(base.lane + 1, Math.min(base.start, segment.start), segmentLength(clip), clip);
+    if (lane >= maxTracks) return notify('사용 가능한 트랙이 없어요.');
+  }
+  remember();
+  if (mode === 'full') Object.assign(clip, { x: 0, y: 0, w: 1, h: 1 });
+  if (mode === 'center') Object.assign(clip, { x: (1 - clip.w) / 2, y: (1 - clip.h) / 2 });
+  if (mode === 'bottom') Object.assign(clip, { x: .12, y: .76, w: .76, h: .15 });
+  if (mode === 'pip') pip(clip);
+  if (pair) {
+    if (!activeTogether) insertAt(clip, lane, Math.min(base.start, segment.start));
+    const w = mode === 'side' ? .5 : 1;
+    const h = mode === 'stack' ? .5 : 1;
+    Object.assign(base.clip, { x: 0, y: 0, w, h, fill: true });
+    Object.assign(clip, { x: 1 - w, y: 1 - h, w, h, fill: true });
+    commit(clip.id, clip.start);
+    revealLane(clip.lane);
+  } else commit();
+}
+
+function showGeometry(clip) {
+  for (const key of ['x', 'y', 'w', 'h']) byId('box-' + key).value = Number((clip[key] * 100).toFixed(2));
+}
+
+function placementControls(segment) {
+  const { clip, lane, start } = segment;
+  byId('lane').value = lane;
+  byId('offset').value = secondsInput(start);
+  byId('opacity').value = Math.round(clip.opacity * 100);
+  byId('opacity-label').textContent = byId('opacity').value + '%';
+  byId('layout').value = 'manual';
+  showGeometry(clip);
+  byId('video-options').hidden = !!clip.shape;
+  byId('shape-options').hidden = !clip.shape;
+  for (const name of ['side', 'stack']) byId('layout').querySelector('[value="' + name + '"]').disabled = !!clip.shape;
+  if (!clip.shape) return;
+  byId('shape-type').value = clip.shape;
+  byId('shape-color').value = clip.color;
+  byId('shape-color').disabled = clip.shape === 'text';
+  byId('ink').value = clip.ink;
+  byId('font').value = clip.font;
+  byId('caption').value = clip.text;
+  byId('shape-duration').value = secondsInput(segmentLength(clip));
+}
+
+function addShape(shape) {
+  byId('shape-dialog').close();
+  if (clips.length >= 300) return notify('클립은 최대 300개까지 추가할 수 있어요.');
+  const at = total && position >= total - .001 ? Math.max(0, total - 4) : position;
+  const duration = Math.max(.04, total > at ? Math.min(4, total - at) : 4);
+  const videoLanes = segments.filter(s => !s.clip.shape && s.start < at + duration && s.end > at).map(s => s.lane);
+  const startLane = Math.max(targetLane, 0, ...videoLanes.map(n => n + 1));
+  const lane = freeLane(startLane, at, duration);
+  if (lane >= maxTracks) return notify('사용 가능한 트랙이 없어요.');
+  remember();
+  const clip = {
+    id: clipId(), start: 0, end: duration, rate: 1, volume: 0, fill: false, align: 50,
+    x: .2, y: .66, w: .6, h: .18, opacity: 1, shape, text: '자막 입력', color: '#6244c7', ink: '#ffffff', font: 44,
+  };
+  if (shape === 'text') Object.assign(clip, { x: .12, y: .76, w: .76, h: .15 });
+  if (shape === 'bubble' || shape === 'oval') Object.assign(clip, { x: .25, y: .42, w: .5, h: .29 });
+  insertAt(clip, lane, at);
+  commit(clip.id, 0);
+  revealLane(lane);
+  document.querySelector('.inspector').scrollTop = 0;
+  byId('caption').focus({ preventScroll: true });
+  byId('caption').select();
+}
+
+for (const [type, label] of Object.entries(shapes)) {
+  const b = document.createElement('button');
+  b.className = 'shape-choice';
+  b.dataset.shape = type;
+  const sample = document.createElement('span');
+  sample.textContent = type === 'text' ? '가' : '';
+  b.append(sample, label);
+  b.addEventListener('click', () => addShape(type));
+  byId('shape-list').append(b);
+  byId('shape-type').append(new Option(label, type));
+}
+
+byId('add-track').addEventListener('click', createLane);
+byId('overlay').addEventListener('click', overlap);
+byId('add-shape').addEventListener('click', () => {
+  stopPlayback();
+  byId('shape-dialog').showModal();
+});
+byId('close-shape').addEventListener('click', () => byId('shape-dialog').close());
+byId('lane').addEventListener('change', event => {
+  const segment = selectedSegment();
+  placeClip(segment.clip, Number(event.target.value), segment.start);
+});
+byId('offset').addEventListener('change', event => {
+  const { clip } = selectedSegment();
+  const n = event.target.valueAsNumber;
+  if (Number.isFinite(n)) placeClip(clip, clip.lane, clamp(n, 0, 1e8), false);
+  else renderInspector();
+});
+byId('layout').addEventListener('change', event => applyLayout(event.target.value));
+byId('shape-duration').addEventListener('change', event => {
+  const { clip } = selectedSegment();
+  const n = event.target.valueAsNumber;
+  if (!Number.isFinite(n)) return renderInspector();
+  stopPlayback();
+  remember();
+  clip.start = 0;
+  clip.end = clamp(n, .04, shapeLimit);
+  commit(clip.id, 0);
+});
+
+for (const [id, field] of Object.entries({
+  caption: 'text', 'shape-type': 'shape', 'shape-color': 'color', ink: 'ink', font: 'font', opacity: 'opacity',
+})) {
+  const input = byId(id);
+  let editing = null;
+  input.addEventListener('input', () => {
+    const { clip } = selectedSegment();
+    stopPlayback();
+    if (editing !== clip.id) remember();
+    editing = clip.id;
+    if (field === 'opacity') {
+      clip.opacity = input.valueAsNumber / 100;
+      byId('opacity-label').textContent = input.value + '%';
+    } else if (field === 'font') clip.font = clamp(Math.round(Number(input.value)), 12, 160);
+    else clip[field] = input.value;
+    byId('shape-color').disabled = clip.shape === 'text';
+    cue(false);
+    refreshTransport();
+    if (field === 'text') {
+      const title = track.querySelector('.selected .clip-caption strong');
+      if (title) title.textContent = clip.text || shapes[clip.shape];
+    }
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => persist(true), 250);
+  });
+  input.addEventListener('change', () => {
+    editing = null;
+    if (field === 'font') input.value = selectedSegment()?.clip.font || 44;
+    renderTrack();
+    persist(true);
+  });
+}
+
+for (const field of ['x', 'y', 'w', 'h']) {
+  byId('box-' + field).addEventListener('change', event => {
+    const { clip } = selectedSegment();
+    const n = event.target.valueAsNumber / 100;
+    if (!Number.isFinite(n)) return showGeometry(clip);
+    stopPlayback();
+    remember();
+    clip[field] = clamp(n, ['w', 'h'].includes(field) ? .02 : 0, 1);
+    clip.x = Math.min(clip.x, 1 - clip.w);
+    clip.y = Math.min(clip.y, 1 - clip.h);
+    commit();
+  });
+}
+
+const stageFrame = byId('preview-frame');
+let transform;
+stageFrame.addEventListener('pointerdown', event => {
+  const layer = event.target.closest('.scene-layer');
+  if (!layer || event.button !== 0 || transform) return;
+  event.preventDefault();
+  stopPlayback();
+  const clip = clips.find(c => c.id === layer.dataset.layer);
+  setPosition(position, clip.id);
+  revealLane(clip.lane);
+  const bounds = stageFrame.getBoundingClientRect();
+  transform = {
+    clip, before: { ...clip }, resize: !!event.target.closest('.resize-layer'),
+    x: event.clientX, y: event.clientY, width: bounds.width, height: bounds.height, pointer: event.pointerId,
+  };
+  stageFrame.setPointerCapture(event.pointerId);
+});
+stageFrame.addEventListener('pointermove', event => {
+  if (!transform || event.pointerId !== transform.pointer) return;
+  const { clip, before, x, y, width, height, resize } = transform;
+  const dx = (event.clientX - x) / width;
+  const dy = (event.clientY - y) / height;
+  if (!transform.changed) {
+    if (Math.abs(dx) + Math.abs(dy) < .004) return;
+    remember();
+    transform.changed = true;
+  }
+  if (resize) {
+    if (clip.shape || event.altKey) {
+      clip.w = clamp(before.w + dx, .02, 1 - clip.x);
+      clip.h = clamp(before.h + dy, .02, 1 - clip.y);
+    } else {
+      const scale = clamp(1 + (Math.abs(dx) > Math.abs(dy) ? dx / before.w : dy / before.h),
+        Math.max(.02 / before.w, .02 / before.h), Math.min((1 - before.x) / before.w, (1 - before.y) / before.h));
+      clip.w = before.w * scale;
+      clip.h = before.h * scale;
+    }
+  } else {
+    clip.x = clamp(before.x + dx, 0, 1 - clip.w);
+    clip.y = clamp(before.y + dy, 0, 1 - clip.h);
+  }
+  showGeometry(clip);
+  cue(false);
+});
+stageFrame.addEventListener('lostpointercapture', () => {
+  if (transform?.changed) {
+    refreshTransport();
+    persist(true);
+  }
+  transform = null;
+});
 
 function splitClip() {
   if (!canSplit()) return;
@@ -637,7 +1036,7 @@ function splitClip() {
   const index = clips.indexOf(clip);
   remember();
   stopPlayback();
-  const right = { ...clip, id: clipId(), start: time };
+  const right = { ...clip, id: clipId(), start: time, offset: clip.lane || clip.offset != null ? position : null };
   clips.splice(index, 1, { ...clip, end: time }, right);
   selected = right.id;
   commit(right.id, time);
@@ -645,13 +1044,16 @@ function splitClip() {
 
 function changeTrim(clip, field, raw) {
   if (!Number.isFinite(raw)) return renderInspector();
-  const duration = media.get(clip.assetId).duration;
+  const duration = sourceDuration(clip);
   const value = field === 'start'
     ? clamp(raw, 0, clip.end - minLength(clip))
     : clamp(raw, clip.start + minLength(clip), duration);
   if (Math.abs(value - clip[field]) < .00001) return renderInspector();
   remember();
   stopPlayback();
+  if (field === 'start' && (clip.lane || clip.offset != null)) {
+    clip.offset = Math.max(0, selectedSegment().start + (value - clip.start) / clip.rate);
+  }
   clip[field] = value;
   commit(clip.id, value, field === 'end');
 }
@@ -673,7 +1075,8 @@ function travel(from, to) {
   if (!state) return;
   stopPlayback();
   to.push(snapshot());
-  ({ clips, selected, position } = state);
+  ({ clips, selected, position, targetLane } = state);
+  delete settings.tracks;
   Object.assign(settings, state.settings);
   commit();
 }
@@ -689,6 +1092,7 @@ function startTrim(event, segment, edge) {
   trimDrag = {
     id: segment.clip.id,
     original: { ...segment.clip },
+    timelineStart: segment.start,
     pointer: event.pointerId,
     x: event.clientX,
     scroll: scroll.scrollLeft,
@@ -710,10 +1114,13 @@ function moveTrim(event) {
     drag.started = true;
   }
   const raw = drag.original[drag.field] + delta * drag.factor;
-  const duration = media.get(clip.assetId).duration;
+  const duration = sourceDuration(clip);
   clip[drag.field] = drag.field === 'start'
     ? clamp(raw, 0, clip.end - minLength(clip))
     : clamp(raw, clip.start + minLength(clip), duration);
+  if (drag.field === 'start' && (clip.lane || clip.offset != null)) {
+    clip.offset = Math.max(0, drag.timelineStart + (clip.start - drag.original.start) / clip.rate);
+  }
   commit(clip.id, clip[drag.field], drag.field === 'end');
 }
 
@@ -737,18 +1144,16 @@ ruler.addEventListener('pointermove', (event) => {
 });
 ruler.addEventListener('lostpointercapture', () => { scrubbing = false; persist(true); });
 track.addEventListener('click', (event) => {
-  if (event.target !== track || !clips.length) return;
+  if ((!event.target.classList.contains('lane') && event.target !== track) || !clips.length) return;
   stopPlayback();
   setPosition(timeFromPointer(event));
 });
 
 function jump(direction) {
   stopPlayback();
-  const segment = atTime(position);
-  if (!segment) return;
-  const index = segments.indexOf(segment);
-  const next = direction > 0 ? segments[index + 1]?.start ?? total
-    : position - segment.start > .1 ? segment.start : segments[index - 1]?.start ?? 0;
+  const marks = [0, ...segments.flatMap(s => [s.start, s.end]), total].sort((a, b) => a - b);
+  const next = direction > 0 ? marks.find(t => t > position + .001) ?? total
+    : marks.reverse().find(t => t < position - .1) ?? 0;
   setPosition(next, undefined, true);
 }
 
@@ -918,17 +1323,15 @@ function exportData() {
   const name = (clean || 'cutroom') + '.mp4';
   return {
     name, settings: { ...settings },
-    clips: clips.map(({ assetId, start, end, rate, volume, fill, align }) =>
-      ({ assetId: media.get(assetId).sourceId, start, end, rate, volume, fill, align })),
+    clips: clips.map(({ id, assetId, ...edit }) => ({ ...edit, assetId: media.get(assetId)?.sourceId })),
   };
 }
 
 function exportSummary() {
-  const first = media.get(clips[0].assetId);
-  const [w, h] = outputSize(first.width, first.height, settings);
-  const duration = planClips(clips, settings.fps).reduce((sum, item) => sum + item.output, 0);
+  const [w, h] = dimensions();
+  const duration = planMovie(clips, settings.fps).reduce((sum, item) => sum + item.output, 0);
   byId('export-summary').textContent = `${w} × ${h} · ${settings.fps} fps · ${clock(duration)}`
-    + (settings.audio && video.muted ? ' · 미리보기 음소거는 적용되지 않아요.' : '')
+    + (settings.audio && muted ? ' · 미리보기 음소거는 적용되지 않아요.' : '')
     + (browserMode && (w * h > 1920 * 1080 || duration > 600) ? ' 긴 영상이나 고해상도 출력은 브라우저 메모리가 부족할 수 있어요.' : '');
 }
 
@@ -960,6 +1363,7 @@ byId('export-options').addEventListener('change', (event) => {
   }
   exportSummary();
   sizePreview();
+  cue();
   persist();
 });
 
@@ -1009,6 +1413,8 @@ async function runExport() {
   const { signal } = job.controller;
   paintExport('running');
   try {
+    const size = dimensions();
+    for (const clip of data.clips) if (clip.shape) clip.png = graphicPng(clip, size);
     if (browserMode) {
       const { renderMovie } = await browserMedia();
       const url = await renderMovie(data.clips, data.settings, (progress) => {
@@ -1021,7 +1427,7 @@ async function runExport() {
       return;
     }
     const { id } = await request('/api/export', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: job.payload,
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
     });
     job.id = id;
     if (signal.aborted) return cancelLocal(job);
@@ -1076,6 +1482,7 @@ byId('aspect').addEventListener('change', (event) => {
   remember();
   settings.aspect = event.target.value;
   sizePreview();
+  cue();
   refreshTransport();
   persist();
 });
@@ -1137,6 +1544,7 @@ byId('apply-silence').addEventListener('click', () => {
   }
   kept.push({ ...clip, id: clipId(), start });
   remember();
+  for (const part of kept.slice(1)) part.offset = null;
   clips.splice(clips.indexOf(clip), 1, ...kept);
   selected = kept[0].id;
   byId('silence-dialog').close();
@@ -1175,19 +1583,13 @@ document.addEventListener('drop', (event) => {
 byId('play').addEventListener('click', togglePlayback);
 byId('previous').addEventListener('click', () => jump(-1));
 byId('next').addEventListener('click', () => jump(1));
-byId('mute').addEventListener('click', () => { video.muted = !video.muted; refreshTransport(); });
+byId('mute').addEventListener('click', () => { muted = !muted; cue(false); refreshTransport(); });
 byId('undo').addEventListener('click', undo);
 byId('redo').addEventListener('click', redo);
 byId('split').addEventListener('click', splitClip);
 byId('remove').addEventListener('click', removeClip);
-byId('move-left').addEventListener('click', () => {
-  const index = clips.findIndex((clip) => clip.id === selected);
-  moveClip(index, index - 1);
-});
-byId('move-right').addEventListener('click', () => {
-  const index = clips.findIndex((clip) => clip.id === selected);
-  moveClip(index, index + 1);
-});
+byId('move-left').addEventListener('click', () => shiftClip(-1));
+byId('move-right').addEventListener('click', () => shiftClip(1));
 for (const [id, field] of [['trim-start', 'start'], ['trim-end', 'end']]) {
   byId(id).addEventListener('change', (event) => {
     const segment = selectedSegment();
@@ -1296,6 +1698,7 @@ async function restore() {
     render();
     cue();
     refreshTransport(true);
+    if (selectedSegment()) revealLane(selectedSegment().lane);
   }
 }
 
@@ -1306,7 +1709,7 @@ window.addEventListener('hashchange', () => {
   location.reload();
 });
 function flush() {
-  if (location.hash === lastHash && media.size && !restoring) persist(true);
+  if (location.hash === lastHash && (media.size || clips.length) && !restoring) persist(true);
 }
 window.addEventListener('pagehide', flush);
 document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });

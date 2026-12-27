@@ -1,7 +1,8 @@
+import { fullBox, layout, validLayer, partArgs, planMovie, canvasSize, boxPixels } from '../public/composition.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileKey, projectHash, readProject } from '../public/project.mjs';
-import { settingsFor, outputSize, planClips, clipArgs, concatArgs, validClip } from '../public/media-tools.mjs';
+import { settingsFor, outputSize, clipArgs, concatArgs, validClip } from '../public/media-tools.mjs';
 
 const source = {
   id: 'abcdefghijklmnopqrstuvwx', name: '첫 번째 영상 #1 🎥.mp4', size: 1357,
@@ -57,7 +58,7 @@ test('relinking does not depend on file name and rejects changed sampled content
 test('frame boundaries do not accumulate rounding errors over multiple cuts', () => {
   for (const fps of [24, 30, 60]) {
     const clips = Array.from({ length: 10 }, () => ({ start: 0, end: .25, rate: 1 }));
-    const plan = planClips(clips, fps);
+    const plan = planMovie(clips, fps);
     assert.equal(plan.reduce((frames, part) => frames + Math.round(part.output * fps), 0), 2.5 * fps);
     assert.ok(plan.every((part) => part.output > 0));
   }
@@ -94,4 +95,59 @@ test('speed changes keep synthesized silence out of the tempo filter', () => {
   const args = clipArgs(input, 'in', 720, 720, 'part');
   assert.equal(args[args.indexOf('-af') + 1], 'anull');
   assert.equal(args[args.indexOf('-t') + 1], '2.250000');
+});
+
+const base = { ...clip, ...fullBox, start: 0, end: 12, rate: 1, volume: 1, lane: 0, source };
+const inset = { ...base, id: 'inset', lane: 1, start: 2, end: 10, rate: 2, offset: 3, w: .25, h: .25, x: .7, y: .7, opacity: .6 };
+const graphic = {
+  ...fullBox, id: 'subtitle', lane: 2, offset: 4, start: 0, end: 2, rate: 1, volume: 0, align: 50, fill: false,
+  color: '#6348cc', ink: '#ffffff', text: '첫 번째 줄\n자막 테스트 😊', font: 40, shape: 'bubble',
+};
+
+test('a version 2 link preserves graphic text, placement, blending and unused tracks', () => {
+  const edit = { ...state, clips: [base, inset, graphic], selected: graphic.id, settings: { ...state.settings, tracks: 5 } };
+  const hash = projectHash(edit);
+  assert.match(hash, /^#cutroom=2\./);
+  const loaded = readProject(hash);
+  assert.equal(loaded.settings.tracks, 5);
+  assert.equal(loaded.clips[2].text, graphic.text);
+  assert.equal(loaded.clips[1].opacity, .6);
+  assert.equal(loaded.clips[1].offset, 3);
+  assert.equal(projectHash({ ...loaded, media: state.media }), hash);
+});
+
+test('a graphic can be the only layer and an empty section renders black', () => {
+  const hash = projectHash({ ...state, media: new Map(), clips: [graphic], selected: graphic.id });
+  const { clips } = readProject(hash);
+  assert.equal(clips[0].shape, 'bubble');
+  const plan = planMovie(clips, 30);
+  assert.deepEqual(plan.map(p => [p.output, p.layers.length]), [[4, 0], [2, 1]]);
+  assert.deepEqual(canvasSize(clips, settingsFor()), [1280, 720]);
+  const args = partArgs(plan[0], 320, 180, () => '', 'out.mkv', settingsFor());
+  assert.ok(args.includes('[base0]'));
+});
+
+test('overlapping clips share time, advance at their own rates and draw from back to front', () => {
+  const plan = planMovie([graphic, inset, base], 30);
+  assert.deepEqual(plan.map(({ startTime, output }) => [startTime, output]), [[0, 3], [3, 1], [4, 2], [6, 1], [7, 5]]);
+  assert.deepEqual(plan[2].layers.map(c => c.lane), [0, 1, 2]);
+  assert.deepEqual(plan[2].layers.map(c => c.start), [4, 4, 0]);
+  assert.equal(plan[3].layers[1].start, 8);
+  const args = partArgs(plan[2], 1280, 720, c => c.shape ? 'graphic.png' : 'input.mp4', 'output.mkv', settingsFor());
+  const graph = args[args.indexOf('-filter_complex') + 1];
+  assert.ok(graph.includes('amix=inputs=3') && graph.includes('colorchannelmixer=aa=0.6'));
+  assert.equal(graph.match(/overlay=/g).length, 3);
+  assert.deepEqual(boxPixels(inset, 1280, 720), [896, 504, 320, 180]);
+});
+
+test('a later clip on the same track is pushed past the previous end', () => {
+  const placed = layout([base, inset, { ...inset, offset: 5 }, { ...base, offset: null }]);
+  assert.deepEqual(placed.map(p => p.start), [0, 3, 7, 12]);
+});
+
+test('invalid coordinates, transparency and captions are rejected', () => {
+  for (const bad of [{ x: -.1 }, { h: 0 }, { lane: 1.2 }, { opacity: 1.5 }, { offset: -1 },
+    { color: 'red' }, { text: 'x'.repeat(501) }, { shape: 'unknown' }]) {
+    assert.equal(validLayer({ ...graphic, ...bad }), false);
+  }
 });

@@ -1,5 +1,7 @@
 import { FFmpeg } from './vendor/ffmpeg/index.js';
-import { safeInput, videoMetadata, outputSize, planClips, clipArgs, concatArgs } from './media-tools.mjs';
+import { safeInput, videoMetadata, concatArgs } from './media-tools.mjs';
+
+import { canvasSize, planMovie, partArgs } from './composition.mjs';
 
 const core = new URL('./vendor/core/ffmpeg-core.js', import.meta.url);
 const wasm = new URL('./vendor/core/ffmpeg-core.wasm', import.meta.url);
@@ -131,9 +133,10 @@ export function renderMovie(clips, settings, onProgress, signal) {
   return serialize(async () => {
     signal.throwIfAborted();
     if (clips.length > 300) throw new Error('내보낼 클립을 300개 이하로 추가해 주세요.');
-    const sources = new Map(clips.map(({ assetId }) => [assetId, files.get(assetId)]));
+    const sources = new Map(clips.filter(c => !c.shape).map(({ assetId }) => [assetId, files.get(assetId)]));
     if ([...sources.values()].some((source) => !source)) throw new Error('원본 영상을 다시 불러와 주세요.');
     const input = Array.from(sources, ([id, source]) => new File([source.file], id));
+    if (!input.length) input.push(new File([''], 'empty'));
     const current = await getEngine();
     signal.throwIfAborted();
     function abort() {
@@ -142,9 +145,16 @@ export function renderMovie(clips, settings, onProgress, signal) {
     }
     signal.addEventListener('abort', abort, { once: true });
     return withFiles(input, async (ffmpeg, folder, inputs) => {
-      const first = sources.get(clips[0].assetId);
-      const [width, height] = outputSize(first.width, first.height, settings);
-      const planned = planClips(clips, settings.fps).map((clip) => ({ ...clip, source: sources.get(clip.assetId) }));
+      const [width, height] = canvasSize(clips, settings, c => sources.get(c.assetId));
+      const pathFor = c => c.shape ? folder + '/image-' + c.image + '.png' : inputs + '/' + c.assetId;
+      const edits = clips.map(({ png, ...clip }, image) => ({ ...clip, source: sources.get(clip.assetId), image }));
+      for (const [i, clip] of edits.entries()) {
+        if (clip.shape) {
+          const png = Uint8Array.from(atob(clips[i].png), c => c.charCodeAt(0));
+          await ffmpeg.writeFile(pathFor(clip), png);
+        }
+      }
+      const planned = planMovie(edits, settings.fps);
       const total = planned.reduce((sum, clip) => sum + clip.output, 0);
       let rendered = 0;
       const list = [];
@@ -153,7 +163,7 @@ export function renderMovie(clips, settings, onProgress, signal) {
         const progress = ({ time }) => onProgress(.96 * (rendered + Math.min(clip.output, Math.max(0, time / 1e6))) / total);
         ffmpeg.on('progress', progress);
         try {
-          await execute(ffmpeg, clipArgs(clip, inputs + '/' + clip.assetId, width, height, folder + '/' + filename, settings));
+          await execute(ffmpeg, partArgs(clip, width, height, pathFor, folder + '/' + filename, settings));
         } finally {
           ffmpeg.off('progress', progress);
         }
