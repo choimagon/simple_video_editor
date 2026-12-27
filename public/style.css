@@ -465,11 +465,16 @@ dialog input:not([type=checkbox]), dialog select { padding: 9px; width: 100%; }
 }
 .geometry-units button[aria-pressed=true] { background: #47385f; color: #e6dcff; }
 #geometry input[type=number] { font-size: 13px; height: 30px; }
-.geometry-options { color: #d9d4e6; font-size: 11px; margin-block: 1px; }
-.geometry-options label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
-#lock-ratio { width: 13px; height: 13px; margin: 0; padding: 0; }
-#box-size { color: #cab6ff; font: 11px ui-monospace, monospace; font-variant-numeric: tabular-nums; }
+.geometry-options .button { min-height: 32px; gap: 5px; padding-inline: 6px; font-size: 12px; }
+#lock-ratio { flex: 2 1 auto; }
+#lock-ratio[aria-pressed=true] { background: var(--accent-strong); color: #1b112e; border-color: var(--accent); }
+#lock-ratio[aria-pressed=true]:hover { background: #bca7ff; }
+#lock-ratio[aria-pressed=true] .unlocked, #lock-ratio[aria-pressed=false] .locked { display: none; }
+#ratio-state { font-size: 10px; padding: 2px 5px; border-radius: 4px; background: #17112533; }
+#source-ratio { flex: 1 1 auto; font-size: 11px; }
+#box-size { color: #cab6ff; font-size: 11px; }
 .geometry-footer { font-size: 10px; color: var(--muted); }
+.geometry-footer > div { display: grid; gap: 2px; font-variant-numeric: tabular-nums; }
 .geometry-footer button { font-size: 11px; }
 @media (max-width: 440px) {
   #geometry { padding-inline: 8px; gap: 6px; }

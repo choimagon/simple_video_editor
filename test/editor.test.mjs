@@ -1,4 +1,4 @@
-import { fullBox, layout, validLayer, partArgs, planMovie, canvasSize, boxPixels, resizeBox } from '../public/composition.mjs';
+import { fullBox, layout, validLayer, partArgs, planMovie, canvasSize, boxPixels, resizeBox, sourceRatioBox } from '../public/composition.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { fileKey, projectHash, readProject } from '../public/project.mjs';
@@ -198,4 +198,17 @@ test('locked shapes and captions scale their type, including after a fractional 
   assert.equal(resizeBox(graphic, size, { h: .5 }, 'se', false).font, 40);
   assert.equal(resizeBox(graphic, size, { x: 0 }).font, 40);
   for (const font of [0, Infinity, 721]) assert.equal(validLayer({ ...graphic, font }), false);
+});
+
+test('original ratio restores a video around its center and re-enables linked resizing', () => {
+  const size = [1280, 720];
+  const box = { ...fullBox, x: .25, y: .25, w: .5, h: .25, lockRatio: false };
+  const restored = sourceRatioBox(box, size, source);
+  assert.equal(restored.lockRatio, true);
+  assert.deepEqual(boxPixels(restored, ...size), [320, 90, 640, 360]);
+  assert.deepEqual(boxPixels(resizeBox(restored, size, { w: .25 }), ...size), [320, 90, 320, 180]);
+  const portrait = sourceRatioBox(fullBox, size, { width: 720, height: 1280 });
+  assert.deepEqual(boxPixels(portrait, ...size), [438, 0, 405, 720]);
+  const nearEdge = sourceRatioBox({ ...box, y: .75 }, size, source);
+  assert.deepEqual(boxPixels(nearEdge, ...size), [320, 360, 640, 360]);
 });

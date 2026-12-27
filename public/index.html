@@ -104,15 +104,23 @@
             <label>높이<input id="box-h" type="number" inputmode="decimal"></label>
           </div>
           <div class="geometry-options">
-            <label title="너비와 높이를 같은 비율로 변경"><input type="checkbox" id="lock-ratio" checked>비율 고정</label>
-            <output id="box-size" aria-label="출력 크기"></output>
+            <button type="button" class="button secondary" id="lock-ratio" aria-pressed="true" aria-controls="box-w box-h">
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <rect x="4" y="10" width="16" height="12" rx="3"/>
+                <path class="locked" d="M7 10V7a5 5 0 0 1 10 0v3"/>
+                <path class="unlocked" d="M7 10V7a5 5 0 0 1 9.8-1.4"/>
+                <path d="M12 15v2"/>
+              </svg>
+              비율 맞춤 <span id="ratio-state" aria-hidden="true">켜짐</span>
+            </button>
+            <button type="button" class="button secondary" id="source-ratio" title="영상 원본의 가로세로 비율로 되돌리고 비율 맞춤 켜기">원본 비율</button>
           </div>
           <div class="field-row">
             <label>X (왼쪽)<input id="box-x" type="number" inputmode="decimal"></label>
             <label>Y (위쪽)<input id="box-y" type="number" inputmode="decimal"></label>
           </div>
           <div class="geometry-footer">
-            <span id="canvas-size"></span>
+            <div><output id="box-size" aria-label="선택 영역 크기"></output><span id="canvas-size"></span></div>
             <button type="button" id="center-box" class="text-action">가운데 정렬</button>
           </div>
         </section>

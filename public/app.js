@@ -1,4 +1,4 @@
-import { boxPixels, canvasSize, fullBox, layout, maxTracks, planMovie, resizeBox, shapeLimit, shapes } from './composition.mjs';
+import { boxPixels, canvasSize, fullBox, layout, maxTracks, planMovie, resizeBox, shapeLimit, shapes, sourceRatioBox } from './composition.mjs';
 import { createScene, graphicPng } from './scene.mjs';
 import { fileKey, projectHash, readProject, cacheFile, recallFile, forgetFiles } from './project.mjs';
 import { defaultSettings } from './media-tools.mjs';
@@ -852,7 +852,11 @@ let editingBox = null;
 function showGeometry(clip) {
   const size = dimensions();
   const pixels = boxPixels(clip, ...size);
-  byId('lock-ratio').checked = clip.lockRatio !== false;
+  const locked = clip.lockRatio !== false;
+  byId('lock-ratio').setAttribute('aria-pressed', String(locked));
+  byId('lock-ratio').title = locked ? '비율 맞춤 끄기 · 너비와 높이를 따로 조절합니다' : '비율 맞춤 켜기 · 현재 가로세로 비율을 유지합니다';
+  byId('ratio-state').textContent = locked ? '켜짐' : '꺼짐';
+  byId('source-ratio').hidden = !!clip.shape;
   if (clip.shape && document.activeElement !== byId('font')) byId('font').value = Number(clip.font.toFixed(2));
   byId('box-size').textContent = `${pixels[2]} × ${pixels[3]} px`;
   byId('canvas-size').textContent = `화면 ${size[0]} × ${size[1]}`;
@@ -879,13 +883,24 @@ function setGeometryUnit(pixels) {
 byId('unit-px').addEventListener('click', () => setGeometryUnit(true));
 byId('unit-percent').addEventListener('click', () => setGeometryUnit(false));
 byId('center-box').addEventListener('click', () => applyLayout('center'));
-byId('lock-ratio').addEventListener('change', event => {
+byId('lock-ratio').addEventListener('click', () => {
   const { clip } = selectedSegment();
   stopPlayback();
   remember();
-  clip.lockRatio = event.target.checked;
+  clip.lockRatio = clip.lockRatio === false;
+  showGeometry(clip);
   refreshTransport();
   persist(true);
+});
+byId('source-ratio').addEventListener('click', () => {
+  const { clip } = selectedSegment();
+  const source = media.get(clip.assetId);
+  if (!source) return;
+  stopPlayback();
+  remember();
+  Object.assign(clip, sourceRatioBox(clip, dimensions(), source));
+  commit();
+  notify('원본 비율로 맞췄어요.');
 });
 
 function placementControls(segment) {

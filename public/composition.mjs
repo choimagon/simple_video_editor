@@ -78,6 +78,16 @@ export function resizeBox(box, size, changes, corner = '', locked = box.lockRati
   return result;
 }
 
+// Keep the chosen width and center where possible. A tall source may need
+// a narrower box to keep the entire video inside the output frame.
+export function sourceRatioBox(box, size, source) {
+  const ratio = source.width * size[1] / (source.height * size[0]);
+  const { w, h } = resizeBox({ ...box, w: ratio, h: 1 }, size, { w: box.w }, '', true);
+  const x = Math.min(1 - w, Math.max(0, box.x + (box.w - w) / 2));
+  const y = Math.min(1 - h, Math.max(0, box.y + (box.h - h) / 2));
+  return { x, y, w, h, lockRatio: true };
+}
+
 // Render one continuous part per set of simultaneous clips, independent of
 // the number of cuts elsewhere. Only active decoders need to be opened.
 export function planMovie(clips, fps) {
