@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { safeInput, videoMetadata, outputSize, outputDuration, clipArgs, concatArgs } from './public/media-tools.mjs';
+import { safeInput, videoMetadata, outputSize, settingsFor, planClips, validClip, clipArgs, concatArgs } from './public/media-tools.mjs';
 
 const directory = dirname(fileURLToPath(import.meta.url));
 const workspace = mkdtempSync(join(tmpdir(), 'cutroom-'));
@@ -26,9 +26,9 @@ class RequestError extends Error {
   }
 }
 
-function run(command, args, onProgress) {
+function run(command, args, onProgress, signal) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { signal, stdio: ['ignore', 'pipe', 'pipe'] });
     processes.add(child);
     let stdout = '';
     let stderr = '';
@@ -53,12 +53,12 @@ function run(command, args, onProgress) {
   });
 }
 
-function ffmpeg(args, progress) {
+function ffmpeg(args, progress, signal) {
   return run('ffmpeg', [
     '-hide_banner', '-nostdin', '-loglevel', 'error', '-y',
     ...(progress ? ['-progress', 'pipe:1', '-nostats'] : []),
     ...args,
-  ], progress);
+  ], progress, signal);
 }
 
 function json(response, status, value) {
@@ -174,7 +174,7 @@ async function importMedia(req, res) {
       }
     }
     sources.set(id, { original, preview, videoType, duration, width, height, videoIndex: video.index, audioIndex: audio?.index, thumb: hasThumb ? thumb : null });
-    json(res, 201, { id, name, duration, width, height, hasThumb });
+    json(res, 201, { id, name, duration, width, height, hasThumb, hasAudio: !!audio });
   } catch (error) {
     await rm(folder, { recursive: true, force: true });
     throw error;
@@ -183,8 +183,9 @@ async function importMedia(req, res) {
 
 async function exportMovie(job, clips) {
   const folder = join(workspace, job.id);
+  const { settings, controller: { signal } } = job;
   const first = clips[0].source;
-  const [width, height] = outputSize(first.width, first.height);
+  const [width, height] = outputSize(first.width, first.height, settings);
   const total = clips.reduce((duration, clip) => duration + clip.output, 0);
   const list = [];
   let rendered = 0;
@@ -193,10 +194,10 @@ async function exportMovie(job, clips) {
     for (const [index, clip] of clips.entries()) {
       const { source, output } = clip;
       const filename = `part-${index}.mkv`;
-      const scale = `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1`;
-      await ffmpeg(clipArgs(clip, source.original, width, height, join(folder, filename), scale), (seconds) => {
+      signal.throwIfAborted();
+      await ffmpeg(clipArgs(clip, source.original, width, height, join(folder, filename), settings), (seconds) => {
         if (Number.isFinite(seconds)) job.progress = Math.max(job.progress, .96 * (rendered + Math.min(output, seconds)) / total);
-      });
+      }, signal);
       list.push(`file '${filename}'\nduration ${output.toFixed(6)}`);
       rendered += output;
       job.progress = .96 * rendered / total;
@@ -204,11 +205,17 @@ async function exportMovie(job, clips) {
     const playlist = join(folder, 'concat.txt');
     await writeFile(playlist, list.join('\n') + '\n');
     job.file = join(folder, 'cutroom.mp4');
-    await ffmpeg(concatArgs(playlist, job.file));
+    await ffmpeg(concatArgs(playlist, job.file, settings), null, signal);
     await Promise.all([...clips.map((_, index) => rm(join(folder, `part-${index}.mkv`))), rm(playlist)]);
+    signal.throwIfAborted();
     job.state = 'done';
     job.progress = 1;
   } catch (error) {
+    if (signal.aborted) {
+      job.state = 'cancelled';
+      await rm(folder, { recursive: true, force: true }).catch(() => {});
+      return;
+    }
     console.error('Export error:', error.message);
     job.state = 'error';
     job.error = '영상을 내보내지 못했어요. 문제가 있는 구간을 확인해 다시 시도해 주세요.';
@@ -234,28 +241,29 @@ async function startExport(req, res) {
   if (!Array.isArray(data?.clips) || data.clips.length === 0 || data.clips.length > 300) {
     throw new RequestError(400, '내보낼 클립을 1개 이상, 300개 이하로 추가해 주세요.');
   }
+  const settings = settingsFor(data.settings);
   const clips = data.clips.map((clip) => {
     const source = sources.get(clip?.assetId);
     if (!source) throw new RequestError(404, '원본 영상이 없어요. 다시 불러와 주세요.');
-    const { start, end, rate } = clip;
-    if (![start, end, rate].every(Number.isFinite) || start < 0 || end <= start || end > source.duration + .001 || rate < .25 || rate > 4) {
-      throw new RequestError(400, '클립의 시작, 끝 또는 배속을 확인해 주세요.');
-    }
-    const output = outputDuration(start, end, rate);
-    return { source, start, end, rate, output };
+    if (!validClip(clip, source.duration)) throw new RequestError(400, '클립의 구간과 설정을 확인해 주세요.');
+    const { start, end, rate, volume, fill, align } = clip;
+    return { source, start, end, rate, volume, fill, align };
   });
   if ([...exports.values()].some((job) => job.state === 'running')) {
     throw new RequestError(409, '이미 영상을 내보내는 중이에요.');
   }
-  const job = { id: randomUUID(), state: 'running', progress: 0 };
+  const name = mediaName(data.name || 'cutroom.mp4');
+  const job = { id: randomUUID(), state: 'running', progress: 0, controller: new AbortController(), settings, name };
   exports.set(job.id, job);
   json(res, 202, { id: job.id });
-  void exportMovie(job, clips);
+  void exportMovie(job, planClips(clips, settings.fps));
 }
 
 const staticPages = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
   ['/style.css', ['style.css', 'text/css; charset=utf-8']],
+  ...['project', 'media-tools', 'timeline-media'].map((file) => [`/${file}.mjs`, [`${file}.mjs`, 'application/javascript; charset=utf-8']]),
   ['/app.js', ['app.js', 'application/javascript; charset=utf-8']],
 ]);
 
@@ -273,6 +281,15 @@ const server = createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/media') return await importMedia(req, res);
     if (method === 'POST' && pathname === '/api/export') return await startExport(req, res);
     if (method === 'GET' && pathname === '/api/session') return json(res, 200, { assets: [...sources.keys()] });
+    if (method === 'DELETE' && /^\/api\/export\/[a-f0-9-]+$/.test(pathname)) {
+      const job = exports.get(pathname.split('/').at(-1));
+      if (!job) throw new RequestError(404, '내보내기 작업을 찾을 수 없어요.');
+      if (job.state === 'running') {
+        job.state = 'cancelled';
+        job.controller.abort();
+      }
+      return json(res, 200, { state: job.state });
+    }
     if (method === 'GET' || method === 'HEAD') {
       const mediaMatch = /^\/api\/media\/([a-f0-9-]+)\/(video|thumbnail)$/.exec(pathname);
       if (mediaMatch) {
@@ -287,7 +304,7 @@ const server = createServer(async (req, res) => {
         if (!job) throw new RequestError(404, '내보내기 작업을 찾을 수 없어요.');
         if (!jobMatch[2]) return json(res, 200, { state: job.state, progress: job.progress, error: job.error });
         if (job.state === 'done') {
-          return await serveFile(req, res, job.file, 'video/mp4', { 'Content-Disposition': 'attachment; filename="cutroom.mp4"' });
+          return await serveFile(req, res, job.file, 'video/mp4', { 'Content-Disposition': `attachment; filename="cutroom.mp4"; filename*=UTF-8''${encodeURIComponent(job.name)}` });
         }
       }
       if (pathname === '/favicon.ico') {
@@ -297,7 +314,7 @@ const server = createServer(async (req, res) => {
       }
       const page = staticPages.get(pathname);
       if (page) {
-        const csp = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self'; media-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+        const csp = "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' blob:; media-src 'self'; frame-ancestors 'none'; base-uri 'none'";
         return await serveFile(req, res, join(directory, 'public', page[0]), page[1], { 'Content-Security-Policy': csp, 'Cache-Control': 'no-cache' });
       }
     }

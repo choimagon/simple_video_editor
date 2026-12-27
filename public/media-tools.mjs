@@ -22,13 +22,68 @@ export function videoMetadata(info) {
   };
 }
 
-export function outputSize(width, height) {
-  const factor = Math.min(1, 1920 / Math.max(width, height), 1080 / Math.min(width, height));
-  return [width, height].map((size) => Math.max(2, Math.round(size * factor / 2) * 2));
+export const defaultSettings = { aspect: 'auto', resolution: 1080, fps: 30, quality: 19, audio: true };
+
+export function settingsFor(value = {}) {
+  const result = { ...defaultSettings };
+  for (const [key, choices] of Object.entries({
+    aspect: ['auto', '16:9', '9:16', '1:1'], resolution: [720, 1080, 'source'],
+    fps: [24, 30, 60], quality: [17, 19, 24], audio: [true, false],
+  })) {
+    if (choices.includes(value?.[key])) result[key] = value[key];
+  }
+  return result;
 }
 
-export function outputDuration(start, end, rate) {
-  return Math.max(1, Math.round((end - start) / rate * 30)) / 30;
+export function validClip(clip, duration) {
+  const { start, end, rate, volume = 1, align = 50, fill = false } = clip;
+  return [start, end, rate, volume, align].every(Number.isFinite) && start >= 0 && end > start
+    && end <= duration + .001 && rate >= .25 && rate <= 4 && volume >= 0 && volume <= 1
+    && align >= 0 && align <= 100 && typeof fill === 'boolean';
+}
+
+export function outputSize(width, height, settings = defaultSettings) {
+  const { aspect, resolution } = settings;
+  const short = resolution === 'source' ? Math.min(width, height) : resolution;
+  const even = (size) => Math.max(2, Math.round(size / 2) * 2);
+  if (aspect !== 'auto') {
+    const long = even(short * 16 / 9);
+    if (aspect === '16:9') return [long, even(short)];
+    if (aspect === '9:16') return [even(short), long];
+    return [even(short), even(short)];
+  }
+  const factor = resolution === 'source' ? 1 : Math.min(1, short * 16 / 9 / Math.max(width, height), short / Math.min(width, height));
+  return [width, height].map((size) => even(size * factor));
+}
+
+// Round the timeline boundaries once, keeping adjacent parts on the same frame grid.
+export function planClips(clips, fps) {
+  let seconds = 0;
+  let frame = 0;
+  return clips.map((clip) => {
+    seconds += (clip.end - clip.start) / clip.rate;
+    const next = Math.max(frame + 1, Math.round(seconds * fps));
+    const output = (next - frame) / fps;
+    const startTime = frame / fps;
+    frame = next;
+    return { ...clip, output, startTime };
+  });
+}
+
+function framing(clip, width, height) {
+  const { source, fill, align = 50 } = clip;
+  const factor = (fill ? Math.max : Math.min)(width / source.width, height / source.height);
+  const [w, h] = [source.width, source.height].map((size) => Math.max(2, Math.round(size * factor / 2) * 2));
+  if (fill) {
+    // Crop before scaling to avoid a huge intermediate frame for very wide videos.
+    const ratio = width / height;
+    const x = align / 100;
+    const crop = source.width / source.height > ratio
+      ? 'crop=iw*' + width / w + ':ih:(iw-ow)*' + x + ':0'
+      : 'crop=iw:ih*' + height / h + ':0:(ih-oh)*' + x;
+    return [crop, `scale=${width}:${height}`];
+  }
+  return [`scale=${w}:${h}`, `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`];
 }
 
 function audioTempo(rate) {
@@ -45,29 +100,29 @@ function audioTempo(rate) {
   return factors.map((factor) => `atempo=${factor}`);
 }
 
-export function clipArgs(clip, input, width, height, outputFile, scale) {
-  const { source, start, end, rate, output } = clip;
-  const silent = source.audioIndex === undefined;
+export function clipArgs(clip, input, width, height, outputFile, settings = defaultSettings) {
+  const { source, start, end, rate, output, volume = 1 } = clip;
+  const silent = source.audioIndex === undefined || volume === 0;
   const duration = (end - start).toFixed(6);
   const video = [
-    `trim=duration=${duration}`, `setpts=(PTS-STARTPTS)/${rate}`, scale,
-    `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`, 'setsar=1', 'fps=30',
-    'tpad=stop_mode=clone:stop_duration=1',
+    `trim=duration=${duration}`, `setpts=(PTS-STARTPTS)/${rate}`, ...framing(clip, width, height),
+    'setsar=1', 'tpad=stop_mode=clone:stop_duration=1', `fps=${settings.fps}`,
   ].join(',');
-  const audio = [`atrim=duration=${duration}`, 'asetpts=PTS-STARTPTS', ...audioTempo(rate), 'aresample=48000', 'apad'].join(',');
+  const audio = [`atrim=duration=${duration}`, 'asetpts=PTS-STARTPTS', ...audioTempo(rate), `volume=${volume}`, 'aresample=48000', 'apad'].join(',');
   return [
     '-ss', start.toFixed(6), ...safeInput, '-i', input,
-    ...(silent ? ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo'] : []),
-    '-map', `0:${source.videoIndex}`, '-map', silent ? '1:a:0' : `0:${source.audioIndex}`,
-    '-vf', video, '-af', audio, '-t', output.toFixed(6),
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19', '-pix_fmt', 'yuv420p',
-    '-c:a', 'pcm_s16le', '-ac', '2', '-ar', '48000', outputFile,
+    ...(settings.audio && silent ? ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo'] : []),
+    '-map', `0:${source.videoIndex}`,
+    ...(settings.audio ? ['-map', silent ? '1:a:0' : `0:${source.audioIndex}`, '-af', audio,
+      '-c:a', 'pcm_s16le', '-ac', '2', '-ar', '48000'] : ['-an']),
+    '-vf', video, '-t', output.toFixed(6),
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', String(settings.quality), '-pix_fmt', 'yuv420p', outputFile,
   ];
 }
 
-export function concatArgs(playlist, outputFile) {
+export function concatArgs(playlist, outputFile, settings = defaultSettings) {
   return [
-    '-f', 'concat', '-safe', '1', '-i', playlist, '-c:v', 'copy', '-c:a', 'aac',
-    '-b:a', '192k', '-movflags', '+faststart', outputFile,
+    '-f', 'concat', '-safe', '1', '-i', playlist, '-c:v', 'copy',
+    ...(settings.audio ? ['-c:a', 'aac', '-b:a', '192k'] : ['-an']), '-movflags', '+faststart', outputFile,
   ];
 }

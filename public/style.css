@@ -322,3 +322,111 @@ progress { flex: 1; height: 9px; accent-color: var(--accent-strong); }
 @media (prefers-reduced-motion: reduce) {
   button, a.button { transition: none; }
 }
+
+/* Project and source recovery */
+.topbar { gap: 12px; }
+.project-tools { display: flex; align-items: center; margin-left: auto; gap: 7px; }
+.project-tools .button { min-height: 36px; font-size: 12px; }
+.export-button { margin-left: 0; }
+.link-info { font-size: 11px; color: var(--muted); padding: 14px; line-height: 1.6; margin-top: auto; border-top: 1px solid var(--line); }
+.link-info label, .include-audio { display: flex; align-items: center; gap: 6px; color: #e1dfec; }
+.link-info p { margin: 6px 0; }
+.link-info input, .include-audio input { margin: 0; }
+input[type=checkbox], input[type=range] { accent-color: var(--accent-strong); cursor: pointer; }
+.text-action { padding: 0; font: inherit; font-size: 10px; background: transparent; border: none; color: var(--accent); }
+.warning, .missing .asset-text span, .reconnect { color: #ffc294; }
+.reconnect { border: 1px solid #704d38; border-radius: 6px; padding: 8px; margin: 0 12px 9px; background: #392b28; font-size: 12px; }
+.missing, .clip.missing { background: #362b2a; border-color: #704d38; }
+.missing .asset-thumb { background: #513c36; }
+.preview-note { max-width: calc(100% - 22px); overflow-wrap: anywhere; }
+select, dialog input:not([type=checkbox]) { font: inherit; color: var(--text); background: #181720; border: 1px solid #444055; border-radius: 6px; padding: 6px; min-width: 0; }
+select { cursor: pointer; }
+.aspect-label { display: flex; flex-wrap: nowrap; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
+.aspect-label select { font-size: 11px; padding: 4px 7px; }
+.compact-group label { font-size: 12px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+.compact-group input[type=range] { margin: 7px 0 3px; padding: 0; }
+.compact-group output { color: #cbb9ff; font: 11px ui-monospace, monospace; }
+.compact-group select { font-size: 11px; }
+.compact-group p { font-size: 11px; color: var(--muted); margin-top: 7px; }
+#crop-control, #silence { margin-top: 8px; }
+#silence { width: 100%; }
+.inspector-body .setting-group { padding-block: 11px; }
+.inspector-body .setting-group h3 { margin-bottom: 7px; }
+.inspector-body .mark-buttons { gap: 4px; }
+.mark-buttons .button { padding-inline: 2px; }
+
+/* Time ruler, filmstrip and audio */
+.timeline-header { gap: 14px; }
+.zoom-tools { display: flex; gap: 2px; align-items: center; margin-left: auto; }
+.zoom-tools button { font-size: 16px; }
+#zoom-fit { font-size: 11px; width: 48px; font-variant-numeric: tabular-nums; }
+#frame-back, #frame-forward { font-size: 22px; width: 26px; }
+.track, .track-label > span { height: 100px; }
+.clip { height: 83px; }
+.clip-strip { opacity: .77; }
+.clip-strip img { flex: 1 1 0; min-width: 0; width: 0; }
+.clip.has-wave .clip-strip, .clip.has-wave .clip-caption { bottom: 24px; }
+.clip .wave { position: absolute; bottom: 0; left: 0; width: 100%; height: 24px; background: #2b2241; pointer-events: none; }
+.clip.selected .wave { background: #453269; }
+.clip.selected { outline: 1px solid #cab3ff; }
+.timeline-empty { top: 73px; }
+
+/* Output panel */
+dialog { width: min(435px, calc(100% - 32px)); }
+dialog label { display: grid; gap: 7px; min-width: 0; color: #cbc9d8; font-size: 12px; }
+dialog input:not([type=checkbox]), dialog select { padding: 9px; width: 100%; }
+.dialog-heading { margin-bottom: 15px; }
+.export-grid { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); margin: 15px 0; gap: 8px; }
+#export-summary, #export-status, #silence-summary { margin: 14px 0; line-height: 1.6; }
+#export-summary, #silence-summary { color: #cdbaf8; font-size: 12px; }
+#cancel-export, #link-dialog button { margin-top: 14px; }
+#start-export, #apply-silence { width: 100%; }
+#download { float: right; }
+@media (min-width: 691px) and (max-width: 980px) {
+  .viewer .preview-mode:not(.boosted) { display: none; }
+  .transport { padding: 0 6px; grid-template-columns: 1fr auto auto; gap: 2px; }
+  .preview-clock { font-size: 10px; gap: 2px; }
+  .playback-buttons { gap: 0; }
+  .transport .icon-button { width: 30px; }
+  .library .link-info { padding: 10px; }
+}
+@media (max-width: 690px) {
+  .workspace { padding: 8px; gap: 8px; grid-template-rows: minmax(300px, 50dvh) 234px minmax(210px, auto); }
+  .topbar { padding: 0 10px; height: 56px; gap: 6px; }
+  .wordmark { gap: 7px; font-size: 16px; }
+  .brand-mark { transform: scale(.87); }
+  .topbar .button { font-size: 11px; padding-inline: 8px; gap: 5px; }
+  .new-project, .mp4-label { display: none; }
+  .timeline-header { display: grid; grid-template-columns: auto 1fr; gap: 0; padding: 3px 10px; flex-basis: 70px; }
+  .timeline-tools, .zoom-tools { justify-self: end; gap: 1px; }
+  .zoom-tools { grid-column: 1 / -1; justify-self: stretch; margin-left: 0; }
+  .zoom-tools .divider { margin-left: auto; opacity: 0; }
+  .zoom-tools .button { min-width: 32px; }
+  .toolbar-button { padding-inline: 5px; }
+  .timeline-footer { flex-basis: 24px; }
+  .keyboard { display: none; }
+  .transport { grid-template-columns: 1fr auto auto; padding: 0 8px; }
+  .link-info { padding-inline: 10px; }
+  .inspector-body .setting-group { padding-inline: 10px; }
+  .inspector-body .selected-file { padding-inline: 10px; }
+  .inspector-body .mark-buttons { grid-template-columns: 1fr; }
+  .speed-options { gap: 2px; }
+  .custom-rate { grid-template-columns: 1fr 55px auto; }
+  .viewer .panel-heading { padding-inline: 10px; }
+  .viewer .preview-mode { font-size: 10px; }
+}
+@media (max-width: 379px) {
+  .topbar .button svg, .export-icon, .timeline-title .count, .viewer .preview-mode:not(.boosted) { display: none; }
+  .transport .playback-buttons { gap: 0; }
+  .transport { padding: 0 4px; }
+  .transport .preview-clock { font-size: 10px; gap: 3px; }
+  .speed-options { grid-template-columns: 1fr 1fr; gap: 4px; }
+  .compact-group label { font-size: 11px; }
+  .compact-group select { padding-inline: 1px; }
+  .output-length, .selected-file { padding-inline: 7px; }
+  .output-length { font-size: 10px; flex-wrap: wrap; }
+  .link-info { font-size: 10px; padding-inline: 6px; }
+  .assets { padding-inline: 6px; }
+  .asset { grid-template-columns: 34px minmax(0, 1fr) 14px; gap: 5px; }
+  .asset-thumb { width: 34px; }
+}

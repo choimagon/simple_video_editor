@@ -1,10 +1,23 @@
+import { fileKey, projectHash, readProject, cacheFile, recallFile, forgetFiles } from './project.mjs';
+import { defaultSettings, outputSize, planClips } from './media-tools.mjs';
+import { resetFrames, filmstrip, analyseAudio, waveform, findSilences } from './timeline-media.mjs';
+
 const byId = (id) => document.getElementById(id);
 const video = byId('preview');
 const track = byId('track');
 const ruler = byId('ruler');
 const timeline = byId('timeline-content');
 const scroll = byId('timeline-scroll');
-const projectKey = 'cutroom-project-v1';
+const settings = { ...defaultSettings };
+const future = [];
+const originals = new Map();
+const stored = new Set();
+let zoom = 1;
+let restoring = false;
+let reconnectOnly = false;
+let saveTimer;
+let lastHash = location.hash;
+let repeatingStep = false;
 const browserMode = document.querySelector('meta[name="cutroom-runtime"]').content === 'browser';
 const browserMedia = () => import('./browser-media.mjs');
 const media = new Map();
@@ -55,17 +68,46 @@ function notify(message) {
   toastTimer = setTimeout(() => { toast.hidden = true; }, 4200);
 }
 
-function persist() {
-  if (browserMode) return;
+function saveNow() {
+  clearTimeout(saveTimer);
+  if (restoring || !media.size) return;
+  const hash = projectHash({ media, clips, selected, position, settings });
+  if (hash !== location.hash) {
+    window.history.replaceState(null, '', hash);
+    if (location.hash !== hash) throw new Error('주소를 갱신하지 못했어요.');
+  }
+  lastHash = hash;
+  byId('save-state').textContent = '주소에 저장됨';
+  byId('save-state').classList.remove('warning');
+}
+
+function persist(immediate = false) {
+  if (restoring || !media.size) return;
+  // Avoid browser history rate limits during scrubbing and trim gestures.
+  if (!immediate && (scrubbing || trimDrag || repeatingStep || (uploading && uploadQueue.length))) {
+    clearTimeout(saveTimer);
+    byId('save-state').textContent = '저장 중…';
+    saveTimer = setTimeout(() => persist(true), 190);
+    return;
+  }
   try {
-    sessionStorage.setItem(projectKey, JSON.stringify({ assets: [...media.values()], clips, selected, position }));
+    saveNow();
+    return true;
   } catch {
-    // Editing remains usable if browser storage is disabled.
+    byId('save-state').textContent = '주소 저장 실패';
+    notify('주소를 갱신하지 못했어요. 링크 복사로 최신 편집본을 저장하세요.');
+    byId('save-state').classList.add('warning');
+    return false;
   }
 }
 
+function snapshot() {
+  return { clips: clips.map((clip) => ({ ...clip })), selected, position, settings: { ...settings } };
+}
+
 function remember() {
-  history.push({ clips: clips.map((clip) => ({ ...clip })), selected, position });
+  history.push(snapshot());
+  future.length = 0;
   if (history.length > 60) history.shift();
 }
 
@@ -92,7 +134,7 @@ function sourcePosition(segment) {
 function computeTimeline() {
   total = clips.reduce((sum, clip) => sum + segmentLength(clip), 0);
   const viewportWidth = scroll.clientWidth || 650;
-  scale = Math.min(105, Math.max(18, (viewportWidth - 35) / Math.max(total, 10)), 150000 / Math.max(total, 1));
+  scale = Math.min(zoom * Math.min(105, Math.max(18, (viewportWidth - 35) / Math.max(total, 10))), 150000 / Math.max(total, 1));
   let start = 0;
   let x = startOffset;
   segments = clips.map((clip) => {
@@ -128,7 +170,7 @@ function thumbnail(asset, className) {
   }
   const image = document.createElement('img');
   image.className = className;
-  image.src = asset.thumbnailUrl ?? `/api/media/${asset.id}/thumbnail`;
+  image.src = asset.thumbnailUrl;
   image.alt = '';
   image.draggable = false;
   return image;
@@ -137,27 +179,32 @@ function thumbnail(asset, className) {
 function renderLibrary() {
   const cards = [...media.values()].map((asset) => {
     const button = document.createElement('button');
-    button.className = 'asset';
+    button.className = asset.missing ? 'asset missing' : 'asset';
     button.type = 'button';
-    button.title = `${asset.name} 타임라인에 추가`;
+    button.title = asset.missing ? `${asset.name} 원본 다시 연결` : `${asset.name} 타임라인에 추가`;
     button.append(thumbnail(asset, 'asset-thumb'));
     const info = document.createElement('div');
     info.className = 'asset-text';
     const name = document.createElement('strong');
     name.textContent = asset.name;
     const duration = document.createElement('span');
-    duration.textContent = clock(asset.duration);
+    duration.textContent = asset.missing ? '원본 다시 연결' : clock(asset.duration);
     info.append(name, duration);
     const plus = document.createElement('span');
     plus.className = 'icon plus';
     plus.setAttribute('aria-hidden', 'true');
     button.append(info, plus);
-    button.addEventListener('click', () => appendClip(asset));
+    button.addEventListener('click', () => asset.missing ? chooseMissing() : appendClip(asset));
     return button;
   });
   byId('assets').replaceChildren(...cards);
-  byId('library-hint').hidden = !cards.length;
   byId('media-count').textContent = cards.length;
+  byId('copy-link').disabled = restoring || !cards.length;
+  const count = [...media.values()].filter((asset) => asset.missing).length;
+  byId('reconnect').hidden = !count || restoring;
+  byId('reconnect').textContent = `원본 ${count}개 다시 연결`;
+  byId('library-hint').hidden = !cards.length || !!count;
+  updateCacheStatus();
 }
 
 function renderRuler() {
@@ -175,7 +222,7 @@ function renderRuler() {
     if (index % 5 === 0) {
       tick.classList.add('major');
       const mark = document.createElement('span');
-      mark.textContent = clock(time, false);
+      mark.textContent = clock(time, step < 1);
       tick.append(mark);
     }
     ticks.append(tick);
@@ -184,6 +231,7 @@ function renderRuler() {
 }
 
 function renderTrack() {
+  resetFrames();
   const cards = segments.map((segment) => {
     const { clip, x, width } = segment;
     const asset = media.get(clip.assetId);
@@ -200,19 +248,18 @@ function renderTrack() {
     click.setAttribute('aria-pressed', String(clip.id === selected));
     const strip = document.createElement('span');
     strip.className = 'clip-strip';
-    if (asset.hasThumb) {
-      for (let index = 0; index < Math.min(24, Math.ceil(width / 80)); index++) {
-        strip.append(thumbnail(asset, ''));
-      }
-    }
+    filmstrip(strip, asset, clip, width);
+    if (asset.missing) element.classList.add('missing');
+    if (asset.peaks) element.classList.add('has-wave');
     const caption = document.createElement('span');
     caption.className = 'clip-caption';
     const name = document.createElement('strong');
     name.textContent = displayName(asset.name);
     const rate = document.createElement('span');
-    rate.textContent = clip.rate === 1 ? '' : `${clip.rate}×`;
+    rate.textContent = [clip.volume === 0 ? '음소거' : '', clip.rate === 1 ? '' : `${clip.rate}×`].filter(Boolean).join(' · ');
     caption.append(name, rate);
     click.append(strip, caption);
+    if (asset.peaks) click.append(waveform(clip, asset.peaks, width));
     click.addEventListener('click', (event) => {
       if (dragClip) return;
       stopPlayback();
@@ -297,6 +344,22 @@ function renderInspector() {
     button.setAttribute('aria-pressed', String(Number(button.dataset.rate) === clip.rate));
   }
   byId('clip-length').textContent = clock(segmentLength(clip));
+  byId('volume').value = Math.round(clip.volume * 100);
+  byId('volume-label').textContent = clip.volume ? byId('volume').value + '%' : '음소거';
+  byId('volume').disabled = !asset.hasAudio;
+  byId('fill').value = clip.fill ? 'fill' : 'fit';
+  byId('align').value = clip.align;
+  byId('align-label').textContent = clip.align + '%';
+  byId('crop-control').hidden = !clip.fill;
+  renderAudioHint(asset);
+}
+
+function renderAudioHint(asset) {
+  byId('silence').hidden = !asset.peaks;
+  const hint = byId('audio-hint');
+  hint.hidden = !!asset.peaks;
+  hint.textContent = asset.missing ? '원본을 연결해 주세요.' : !asset.hasAudio ? '소리가 없는 원본입니다.'
+    : asset.analysing ? '파형 분석 중…' : '이 파일은 파형 분석을 지원하지 않아요.';
 }
 
 function sizePreview() {
@@ -304,13 +367,18 @@ function sizePreview() {
   if (!asset) return;
   const stage = byId('stage');
   const frame = byId('preview-frame');
-  const aspect = asset.width / asset.height;
+  const [w, h] = outputSize(asset.width, asset.height, settings);
+  const aspect = w / h;
   const width = Math.min(stage.clientWidth, stage.clientHeight * aspect);
   frame.style.width = `${width}px`;
   frame.style.height = `${width / aspect}px`;
 }
 
 function render() {
+  byId('aspect').value = settings.aspect;
+  byId('zoom-fit').textContent = Math.round(zoom * 100) + '%';
+  byId('zoom-in').disabled = zoom >= 16;
+  byId('zoom-out').disabled = zoom <= .125;
   computeTimeline();
   sizePreview();
   position = clamp(position, 0, total);
@@ -321,6 +389,7 @@ function render() {
 }
 
 function canSplit() {
+  if (clips.length >= 300) return false;
   const segment = atTime(position);
   if (!insideTrim(segment, position)) return false;
   const point = sourcePosition(segment);
@@ -330,6 +399,7 @@ function canSplit() {
 
 function refreshTransport(follow = false) {
   const hasVideo = !!clips.length;
+  const missing = media.get(atTime(position)?.clip.assetId)?.missing;
   const segment = selectedSegment();
   const index = clips.findIndex((clip) => clip.id === selected);
   byId('viewer-empty').hidden = hasVideo;
@@ -337,16 +407,19 @@ function refreshTransport(follow = false) {
   byId('playhead').hidden = !hasVideo;
   byId('current-time').textContent = clock(position);
   byId('duration').textContent = clock(total);
-  byId('play').disabled = !hasVideo;
+  byId('play').disabled = !hasVideo || missing;
+  byId('frame-back').disabled = position <= 0;
+  byId('frame-forward').disabled = !hasVideo || position >= total;
   byId('play').setAttribute('aria-label', playing ? '일시 정지' : '재생');
   byId('play').querySelector('.play').classList.toggle('pause', playing);
   byId('mute').disabled = !hasVideo;
-  byId('mute').setAttribute('aria-label', video.muted ? '음소거 해제' : '음소거');
+  byId('mute').setAttribute('aria-label', video.muted ? '미리보기 음소거 해제' : '미리보기 음소거');
   byId('mute').querySelector('.volume').classList.toggle('muted', video.muted);
-  byId('export').disabled = !hasVideo;
+  byId('export').disabled = !hasVideo || uploading || restoring || clips.some((clip) => media.get(clip.assetId).missing);
   byId('previous').disabled = !hasVideo || position < .001;
   byId('next').disabled = !hasVideo || position > total - .001;
   byId('undo').disabled = !history.length;
+  byId('redo').disabled = !future.length;
   byId('split').disabled = !canSplit();
   byId('move-left').disabled = index <= 0;
   byId('move-right').disabled = index < 0 || index >= clips.length - 1;
@@ -402,7 +475,21 @@ function cue() {
     updatePreviewRate();
     return;
   }
-  const assetId = segment.clip.assetId;
+  const { assetId, volume, fill, align } = segment.clip;
+  const asset = media.get(assetId);
+  video.volume = volume;
+  video.style.objectFit = fill ? 'cover' : 'contain';
+  video.style.objectPosition = `${align}% ${align}%`;
+  video.hidden = !!asset.missing;
+  if (asset.missing) {
+    stopPlayback();
+    loadedAsset = active = pendingCue = null;
+    video.removeAttribute('src');
+    video.load();
+    byId('preview-note').textContent = `${asset.name} · 원본을 다시 선택하세요.`;
+    byId('preview-note').hidden = false;
+    return;
+  }
   active = segment.clip.id;
   pendingCue = { time: sourcePosition(segment), rate: segment.clip.rate, serial: ++cueSerial };
   if (assetId !== loadedAsset) {
@@ -410,7 +497,7 @@ function cue() {
     video.pause();
     byId('preview-note').textContent = '영상을 불러오는 중…';
     byId('preview-note').hidden = false;
-    video.src = media.get(assetId).videoUrl ?? `/api/media/${assetId}/video`;
+    video.src = asset.videoUrl;
     video.load();
   }
   applyCue();
@@ -442,7 +529,7 @@ function togglePlayback() {
     persist();
     return;
   }
-  if (position >= total - .001) position = 0;
+  if (position >= total - .001) setPosition(0);
   playing = true;
   cue();
   refreshTransport(true);
@@ -453,6 +540,9 @@ function advance() {
   if (index < 0) return;
   position = segments[index].end;
   if (index < segments.length - 1) {
+    selected = segments[index + 1].clip.id;
+    renderTrack();
+    renderInspector();
     cue();
   } else {
     stopPlayback();
@@ -507,7 +597,7 @@ function appendClip(asset, saveHistory = true) {
   }
   if (saveHistory) remember();
   stopPlayback();
-  const clip = { id: clipId(), assetId: asset.id, start: 0, end: asset.duration, rate: 1 };
+  const clip = { id: clipId(), assetId: asset.id, start: 0, end: asset.duration, rate: 1, volume: 1, fill: false, align: 50 };
   clips.push(clip);
   selected = clip.id;
   commit(clip.id, 0);
@@ -578,13 +668,18 @@ function changeRate(raw) {
   commit(segment.clip.id, time, true);
 }
 
-function undo() {
-  const previous = history.pop();
-  if (!previous) return;
+function travel(from, to) {
+  const state = from.pop();
+  if (!state) return;
   stopPlayback();
-  ({ clips, selected, position } = previous);
+  to.push(snapshot());
+  ({ clips, selected, position } = state);
+  Object.assign(settings, state.settings);
   commit();
 }
+
+const undo = () => travel(history, future);
+const redo = () => travel(future, history);
 
 function startTrim(event, segment, edge) {
   if (event.button !== 0) return;
@@ -623,7 +718,7 @@ function moveTrim(event) {
 }
 
 timeline.addEventListener('pointermove', moveTrim);
-timeline.addEventListener('lostpointercapture', () => { trimDrag = null; });
+timeline.addEventListener('lostpointercapture', () => { if (trimDrag) persist(true); trimDrag = null; });
 
 function timeFromPointer(event) {
   return timeAt(event.clientX - timeline.getBoundingClientRect().left);
@@ -640,7 +735,7 @@ ruler.addEventListener('pointerdown', (event) => {
 ruler.addEventListener('pointermove', (event) => {
   if (scrubbing) setPosition(timeFromPointer(event));
 });
-ruler.addEventListener('lostpointercapture', () => { scrubbing = false; });
+ruler.addEventListener('lostpointercapture', () => { scrubbing = false; persist(true); });
 track.addEventListener('click', (event) => {
   if (event.target !== track || !clips.length) return;
   stopPlayback();
@@ -664,40 +759,217 @@ async function request(url, options) {
   return data;
 }
 
-async function addFiles(list) {
-  uploadQueue.push(...list);
+let cacheFailed = false;
+function updateCacheStatus() {
+  byId('clear-files').hidden = !stored.size;
+  byId('cache-status').textContent = cacheFailed ? '보관 공간이 부족하거나 저장이 차단됐어요. 원본 파일을 따로 보관하세요.'
+    : stored.size ? `보관된 원본 ${stored.size}개` : '';
+}
+
+async function keepOriginal(id, file) {
+  if (!byId('cache-files').checked) return;
+  try {
+    await cacheFile(id, file);
+    stored.add(id);
+  } catch {
+    cacheFailed = true;
+  }
+  updateCacheStatus();
+}
+
+function chooseMissing() {
+  reconnectOnly = true;
+  fileInput.click();
+}
+
+function analyse(asset, file) {
+  if (!asset.hasAudio) return;
+  asset.analysing = true;
+  analyseAudio(asset, file).then((peaks) => {
+    asset.analysing = false;
+    asset.peaks = peaks;
+    if (selectedSegment()?.clip.assetId === asset.id) renderAudioHint(asset);
+    if (!peaks) return;
+    for (const segment of segments) {
+      if (segment.clip.assetId !== asset.id) continue;
+      const node = track.querySelector(`[data-id="${segment.clip.id}"]`);
+      if (!node || node.querySelector('.wave')) continue;
+      node.classList.add('has-wave');
+      node.querySelector('.clip-main').append(waveform(segment.clip, peaks, segment.width));
+    }
+  });
+}
+
+async function connect(file, key, cached = false) {
+  const existing = media.get(key);
+  if (existing && !existing.missing) {
+    if (!cached) appendClip(existing);
+    return;
+  }
+  if (!existing && media.size >= 300) throw new Error('원본은 최대 300개까지 불러올 수 있어요.');
+  const cacheKey = 'cutroom-source-' + key;
+  let source;
+  if (!browserMode) {
+    try {
+      const previous = JSON.parse(sessionStorage.getItem(cacheKey));
+      if (previous && (await request('/api/session')).assets.includes(previous.id)) source = previous;
+    } catch { /* Continue with a fresh local import. */ }
+  }
+  if (!source) {
+    source = browserMode ? await (await browserMedia()).addMedia(file) : await request('/api/media', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name) },
+      body: file,
+    });
+    if (!browserMode) {
+      try { sessionStorage.setItem(cacheKey, JSON.stringify(source)); } catch { /* Optional optimization. */ }
+    }
+  }
+  if (existing && (existing.size !== file.size || Math.abs(existing.duration - source.duration) > .05
+    || existing.width !== source.width || existing.height !== source.height)) {
+    throw new Error('원본 영상의 정보가 링크와 달라요.');
+  }
+  const asset = {
+    ...source, id: key, sourceId: source.id, size: file.size,
+    videoUrl: source.videoUrl ?? `/api/media/${source.id}/video`,
+    thumbnailUrl: source.thumbnailUrl ?? `/api/media/${source.id}/thumbnail`,
+  };
+  media.set(key, asset);
+  originals.set(key, file);
+  if (cached) stored.add(key);
+  analyse(asset, file);
+  renderLibrary();
+  if (!existing) appendClip(asset);
+  else if (!restoring) {
+    render();
+    cue();
+    persist();
+  }
+  if (!cached) await keepOriginal(key, file);
+}
+
+async function addFiles(list, reconnect = false) {
+  if (restoring) return;
+  for (const file of list) uploadQueue.push({ file, reconnect });
   if (uploading || !uploadQueue.length) return;
   uploading = true;
   const status = byId('upload-status');
   status.hidden = false;
+  refreshTransport();
   while (uploadQueue.length) {
-    const file = uploadQueue.shift();
+    const { file, reconnect } = uploadQueue.shift();
     status.textContent = `${file.name} 불러오는 중…`;
     try {
-      const asset = browserMode ? await (await browserMedia()).addMedia(file) : await request('/api/media', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(file.name) },
-        body: file,
-      });
-      media.set(asset.id, asset);
-      renderLibrary();
-      appendClip(asset);
-      persist();
+      const key = await fileKey(file);
+      const existing = media.get(key);
+      if (!existing?.missing && (reconnect || [...media.values()].some((a) => a.missing && a.name === file.name))) {
+        throw new Error('링크의 원본과 일치하지 않아요. 원래 파일을 선택하세요.');
+      }
+      await connect(file, key);
     } catch (error) {
       notify(`${file.name} · ${error.message}`);
     }
   }
   status.hidden = true;
   uploading = false;
+  persist(true);
+  refreshTransport();
+}
+
+byId('cache-files').addEventListener('change', async (event) => {
+  const enabled = event.target.checked;
+  try { localStorage.setItem('cutroom-cache', String(enabled)); } catch { /* Private mode. */ }
+  if (enabled) {
+    cacheFailed = false;
+    for (const [key, file] of originals) await keepOriginal(key, file);
+  }
+});
+
+byId('clear-files').addEventListener('click', async () => {
+  if (!window.confirm('이 프로젝트에 쓰인 원본 보관본을 이 브라우저에서 지울까요? 같은 원본을 쓰는 링크도 다음에 파일을 다시 선택해야 합니다.')) return;
+  try {
+    await forgetFiles([...stored]);
+    stored.clear();
+    cacheFailed = false;
+    updateCacheStatus();
+    notify('브라우저 보관본을 지웠어요. 편집 기록은 링크에 남아 있어요.');
+  } catch { notify('보관본을 지우지 못했어요.'); }
+});
+
+byId('copy-link').addEventListener('click', async () => {
+  let url;
+  try {
+    const hash = projectHash({ media, clips, position, selected, settings });
+    url = location.href.split('#')[0] + hash;
+    persist(true);
+  } catch { notify('편집 링크가 너무 길어요.'); return; }
+  try {
+    await navigator.clipboard.writeText(url);
+    notify('현재 편집 링크를 복사했어요. 다른 기기에서는 원본을 다시 연결하세요.');
+  } catch {
+    byId('link-text').value = url;
+    byId('link-dialog').showModal();
+    byId('link-text').select();
+  }
+});
+
+function exportData() {
+  const clean = byId('filename').value.trim().replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/\.mp4$/i, '');
+  const name = (clean || 'cutroom') + '.mp4';
+  return {
+    name, settings: { ...settings },
+    clips: clips.map(({ assetId, start, end, rate, volume, fill, align }) =>
+      ({ assetId: media.get(assetId).sourceId, start, end, rate, volume, fill, align })),
+  };
+}
+
+function exportSummary() {
+  const first = media.get(clips[0].assetId);
+  const [w, h] = outputSize(first.width, first.height, settings);
+  const duration = planClips(clips, settings.fps).reduce((sum, item) => sum + item.output, 0);
+  byId('export-summary').textContent = `${w} × ${h} · ${settings.fps} fps · ${clock(duration)}`
+    + (settings.audio && video.muted ? ' · 미리보기 음소거는 적용되지 않아요.' : '')
+    + (browserMode && (w * h > 1920 * 1080 || duration > 600) ? ' 긴 영상이나 고해상도 출력은 브라우저 메모리가 부족할 수 있어요.' : '');
 }
 
 function showExport() {
+  stopPlayback();
+  persist();
   const dialog = byId('export-dialog');
   if (!dialog.open) dialog.showModal();
+  if (exportJob?.state === 'running') return;
+  if (exportJob?.state === 'done' && exportJob.payload === JSON.stringify(exportData())) {
+    paintExport('done', 1);
+    return;
+  }
+  showOptions();
 }
 
+function showOptions() {
+  for (const key of ['fps', 'resolution', 'quality']) byId(key).value = settings[key];
+  byId('include-audio').checked = settings.audio;
+  exportSummary();
+  paintExport('options');
+}
+
+byId('export-options').addEventListener('change', (event) => {
+  const control = event.target;
+  if (control.id === 'include-audio') settings.audio = control.checked;
+  else if (['fps', 'resolution', 'quality'].includes(control.id)) {
+    settings[control.id] = control.value === 'source' ? 'source' : Number(control.value);
+  }
+  exportSummary();
+  sizePreview();
+  persist();
+});
+
 function paintExport(state, progress = 0, error = '') {
-  byId('progress-row').hidden = state !== 'running';
+  const running = state === 'running';
+  byId('export-options').hidden = state !== 'options' && state !== 'error';
+  byId('export-status').hidden = state === 'options';
+  byId('progress-row').hidden = !running;
+  byId('cancel-export').hidden = !running;
+  byId('export-again').hidden = state !== 'done';
   byId('download').hidden = state !== 'done';
   byId('export-progress').value = Math.round(progress * 100);
   byId('export-percent').textContent = `${Math.round(progress * 100)}%`;
@@ -705,52 +977,183 @@ function paintExport(state, progress = 0, error = '') {
   if (state === 'done') {
     status.textContent = '영상이 준비됐어요.';
     byId('download').href = exportJob.url ?? `/api/export/${exportJob.id}/download`;
+    byId('download').download = exportJob.name;
     if (!byId('export-dialog').open) notify('MP4가 준비됐어요. 내보내기 버튼에서 다운로드할 수 있어요.');
+  } else if (running) {
+    const seconds = (performance.now() - exportJob.started) / 1000;
+    const estimate = progress > .03 && progress < .96 && seconds > 2
+      ? ` · 약 ${Math.ceil(seconds * (1 - progress) / progress)}초 남음` : '';
+    status.textContent = (progress >= .96 ? 'MP4를 완성하고 있어요.' : '클립을 처리하고 있어요.') + estimate;
   } else {
-    status.textContent = state === 'error' ? error : '클립을 연결하는 중이에요.';
+    status.textContent = error;
+  }
+}
+
+async function cancelLocal(job) {
+  try {
+    await request(`/api/export/${job.id}`, { method: 'DELETE' });
+  } catch {
+    notify('서버에서 작업이 취소됐는지 확인하지 못했어요.');
   }
 }
 
 async function runExport() {
-  if (!clips.length) return;
-  const payload = JSON.stringify({ clips });
-  if (exportJob?.state === 'running' || (exportJob?.state === 'done' && exportJob.payload === payload)) {
-    showExport();
-    return;
-  }
+  if (!clips.length || exportJob?.state === 'running') return;
+  const data = exportData();
   if (exportJob?.url) URL.revokeObjectURL(exportJob.url);
-  exportJob = { payload, state: 'running' };
-  showExport();
+  const job = {
+    payload: JSON.stringify(data), name: data.name, state: 'running',
+    controller: new AbortController(), started: performance.now(),
+  };
+  exportJob = job;
+  const { signal } = job.controller;
   paintExport('running');
   try {
     if (browserMode) {
       const { renderMovie } = await browserMedia();
-      exportJob.url = await renderMovie(JSON.parse(payload).clips, (progress) => paintExport('running', progress));
-      exportJob.state = 'done';
+      const url = await renderMovie(data.clips, data.settings, (progress) => {
+        if (!signal.aborted) paintExport('running', progress);
+      }, signal);
+      if (signal.aborted) return URL.revokeObjectURL(url);
+      job.url = url;
+      job.state = 'done';
       paintExport('done', 1);
       return;
     }
     const { id } = await request('/api/export', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload,
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: job.payload,
     });
-    exportJob.id = id;
-    while (exportJob.state === 'running') {
+    job.id = id;
+    if (signal.aborted) return cancelLocal(job);
+    while (job.state === 'running') {
       const result = await request(`/api/export/${id}`);
-      exportJob.state = result.state;
+      if (signal.aborted) return;
+      job.state = result.state;
       paintExport(result.state, result.progress, result.error);
-      if (result.state === 'running') await new Promise((resolve) => setTimeout(resolve, 400));
+      if (result.state === 'running') await new Promise((resolve) => setTimeout(resolve, 350));
     }
   } catch (error) {
-    exportJob.state = 'error';
-    paintExport('error', 0, error.message);
+    if (signal.aborted) return;
+    job.state = 'error';
+    paintExport('error', 0, error.message || '영상을 만들지 못했어요. 해상도를 낮춰 다시 시도해 주세요.');
   }
 }
 
+byId('cancel-export').addEventListener('click', async () => {
+  const job = exportJob;
+  if (job?.state !== 'running') return;
+  job.state = 'cancelled';
+  job.controller.abort();
+  if (job.id) await cancelLocal(job);
+  if (job !== exportJob) return;
+  showOptions();
+  paintExport('error', 0, '내보내기를 취소했어요.');
+});
+byId('start-export').addEventListener('click', runExport);
+byId('export-again').addEventListener('click', showOptions);
+
+function stepFrame(direction) {
+  if (!clips.length) return;
+  stopPlayback();
+  const fps = settings.fps;
+  const current = position * fps;
+  const next = direction < 0 ? Math.ceil(current - .00001) - 1 : Math.floor(current + .00001) + 1;
+  setPosition(next / fps, undefined, true);
+}
+
+function changeZoom(amount) {
+  zoom = clamp(amount, .125, 16);
+  render();
+  scroll.scrollLeft = Math.max(0, xAt(position) - scroll.clientWidth / 2);
+}
+
+byId('zoom-in').addEventListener('click', () => changeZoom(zoom * 2));
+byId('zoom-out').addEventListener('click', () => changeZoom(zoom / 2));
+byId('zoom-fit').addEventListener('click', () => changeZoom(1));
+byId('frame-back').addEventListener('click', () => stepFrame(-1));
+byId('frame-forward').addEventListener('click', () => stepFrame(1));
+byId('aspect').addEventListener('change', (event) => {
+  remember();
+  settings.aspect = event.target.value;
+  sizePreview();
+  refreshTransport();
+  persist();
+});
+
+byId('fill').addEventListener('change', (event) => {
+  const { clip } = selectedSegment();
+  remember();
+  stopPlayback();
+  clip.fill = event.target.value === 'fill';
+  commit();
+});
+
+for (const field of ['align', 'volume']) {
+  const input = byId(field);
+  let changed = false;
+  input.addEventListener('input', () => {
+    const { clip } = selectedSegment();
+    if (!changed) remember();
+    changed = true;
+    stopPlayback();
+    const n = input.valueAsNumber;
+    clip[field] = field === 'volume' ? n / 100 : n;
+    byId(field + '-label').textContent = n === 0 && field === 'volume' ? '음소거' : n + '%';
+    cue();
+  });
+  input.addEventListener('change', () => {
+    changed = false;
+    renderTrack();
+    persist(true);
+  });
+}
+
+let silences = [];
+function detectSilences() {
+  const { clip } = selectedSegment();
+  const peaks = media.get(clip.assetId).peaks;
+  silences = findSilences(clip, peaks, Number(byId('threshold').value), Number(byId('pause-length').value));
+  const seconds = silences.reduce((sum, [a, b]) => sum + (b - a) / clip.rate, 0);
+  const tooMany = clips.length + silences.length > 300;
+  byId('silence-summary').textContent = tooMany ? '분할 후 클립이 300개를 넘어요. 최소 길이를 늘려 주세요.'
+    : silences.length ? `${silences.length}곳 · ${seconds.toFixed(2)}초 단축` : '해당하는 무음 구간이 없어요.';
+  byId('apply-silence').disabled = !silences.length || tooMany;
+}
+
+byId('silence').addEventListener('click', () => {
+  stopPlayback();
+  detectSilences();
+  byId('silence-dialog').showModal();
+});
+byId('silence-dialog').addEventListener('change', detectSilences);
+byId('close-silence').addEventListener('click', () => byId('silence-dialog').close());
+byId('apply-silence').addEventListener('click', () => {
+  const { clip } = selectedSegment();
+  const kept = [];
+  let start = clip.start;
+  for (const [a, b] of silences) {
+    kept.push({ ...clip, id: clipId(), start, end: a });
+    start = b;
+  }
+  kept.push({ ...clip, id: clipId(), start });
+  remember();
+  clips.splice(clips.indexOf(clip), 1, ...kept);
+  selected = kept[0].id;
+  byId('silence-dialog').close();
+  commit(selected, clip.start);
+});
+
 const fileInput = byId('files');
 const dropzone = byId('dropzone');
-for (const id of ['import', 'hero-import', 'dropzone']) byId(id).addEventListener('click', () => fileInput.click());
+for (const id of ['import', 'hero-import', 'dropzone']) byId(id).addEventListener('click', () => {
+  reconnectOnly = false;
+  fileInput.click();
+});
+byId('reconnect').addEventListener('click', chooseMissing);
+fileInput.addEventListener('cancel', () => { reconnectOnly = false; });
 fileInput.addEventListener('change', () => {
-  void addFiles(fileInput.files);
+  void addFiles(fileInput.files, reconnectOnly);
+  reconnectOnly = false;
   fileInput.value = '';
 });
 document.addEventListener('dragover', (event) => {
@@ -774,6 +1177,7 @@ byId('previous').addEventListener('click', () => jump(-1));
 byId('next').addEventListener('click', () => jump(1));
 byId('mute').addEventListener('click', () => { video.muted = !video.muted; refreshTransport(); });
 byId('undo').addEventListener('click', undo);
+byId('redo').addEventListener('click', redo);
 byId('split').addEventListener('click', splitClip);
 byId('remove').addEventListener('click', removeClip);
 byId('move-left').addEventListener('click', () => {
@@ -801,24 +1205,32 @@ byId('speeds').addEventListener('click', (event) => {
   const button = event.target.closest('[data-rate]');
   if (button) changeRate(Number(button.dataset.rate));
 });
-byId('export').addEventListener('click', runExport);
+byId('export').addEventListener('click', showExport);
 byId('close-export').addEventListener('click', () => byId('export-dialog').close());
 document.addEventListener('keydown', (event) => {
-  if (event.target.closest('input, textarea, [contenteditable], dialog') || byId('export-dialog').open) return;
+  if (restoring || event.defaultPrevented || event.target.closest('input, textarea, [contenteditable], dialog')
+      || document.querySelector('dialog[open]')) return;
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+    if (event.target.closest('select')) return;
+    event.preventDefault();
+    repeatingStep = event.repeat;
+    stepFrame(event.key === 'ArrowLeft' ? -1 : 1);
+    return;
+  }
   if (event.key === 'Shift' && !event.metaKey && !event.ctrlKey && !event.altKey && clips.length) {
     heldShiftKeys.add(event.code);
     updatePreviewRate();
     return;
   }
-  if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'z') {
-    if (!history.length) return;
+  if ((event.metaKey || event.ctrlKey) && (event.code === 'KeyZ' || event.key.toLowerCase() === 'z')) {
     event.preventDefault();
-    undo();
+    if (event.shiftKey) redo();
+    else undo();
   } else if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.repeat) {
     if (event.code === 'Space' && (!event.target.closest('button, a') || event.target.closest('.clip-main'))) {
       event.preventDefault();
       togglePlayback();
-    } else if (event.key.toLowerCase() === 's' && canSplit()) {
+    } else if ((event.code === 'KeyS' || event.key.toLowerCase() === 's') && canSplit()) {
       event.preventDefault();
       splitClip();
     } else if (['Delete', 'Backspace'].includes(event.key) && selected) {
@@ -828,33 +1240,76 @@ document.addEventListener('keydown', (event) => {
   }
 });
 document.addEventListener('keyup', (event) => {
+  if (repeatingStep && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+    repeatingStep = false;
+    persist(true);
+  }
   if (heldShiftKeys.delete(event.code)) updatePreviewRate();
 });
 window.addEventListener('blur', () => {
+  if (repeatingStep) { repeatingStep = false; persist(true); }
   if (!heldShiftKeys.size) return;
   heldShiftKeys.clear();
   updatePreviewRate();
 });
 
 async function restore() {
+  try { byId('cache-files').checked = localStorage.getItem('cutroom-cache') !== 'false'; } catch { /* Optional. */ }
+  if (!location.hash) {
+    renderLibrary();
+    render();
+    return;
+  }
+  restoring = true;
+  const status = byId('upload-status');
+  const workspace = document.querySelector('.workspace');
+  workspace.inert = true;
   try {
-    if (browserMode) return;
-    const saved = JSON.parse(sessionStorage.getItem(projectKey) || 'null');
-    if (!saved) return;
-    const session = await request('/api/session');
-    for (const asset of saved.assets) if (session.assets.includes(asset.id)) media.set(asset.id, asset);
-    clips = saved.clips.filter((clip) => media.has(clip.assetId));
-    selected = clips.some((clip) => clip.id === saved.selected) ? saved.selected : clips[0]?.id ?? null;
-    position = Number.isFinite(saved.position) ? saved.position : 0;
+    const saved = readProject(location.hash);
+    for (const asset of saved.assets) media.set(asset.id, asset);
+    ({ clips, selected, position } = saved);
+    Object.assign(settings, saved.settings);
+    renderLibrary();
+    render();
+    byId('save-state').textContent = '원본 확인 중…';
+    status.hidden = false;
+    for (const asset of saved.assets) {
+      status.textContent = `${asset.name} 복원 중…`;
+      try {
+        const file = await recallFile(asset.id);
+        if (file && await fileKey(file) === asset.id) await connect(file, asset.id, true);
+      } catch {
+        // Preserve the timeline even if storage is unavailable or the file can't be opened.
+      }
+    }
+    byId('save-state').textContent = '주소에 저장됨';
+    if ([...media.values()].some((a) => a.missing)) notify('편집 기록을 복원했어요. 원본 영상을 다시 연결하세요.');
   } catch {
-    notify('이전 편집을 불러올 수 없어요.');
+    byId('save-state').textContent = '편집 링크 오류';
+    byId('save-state').classList.add('warning');
+    notify('편집 링크를 읽을 수 없어요. 주소를 빠짐없이 복사했는지 확인해 주세요.');
   } finally {
+    restoring = false;
+    workspace.inert = false;
+    status.hidden = true;
     renderLibrary();
     render();
     cue();
+    refreshTransport(true);
   }
 }
 
+window.addEventListener('hashchange', () => {
+  if (location.hash === lastHash) return;
+  clearTimeout(saveTimer);
+  restoring = true;
+  location.reload();
+});
+function flush() {
+  if (location.hash === lastHash && media.size && !restoring) persist(true);
+}
+window.addEventListener('pagehide', flush);
+document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
 new ResizeObserver(render).observe(scroll);
 new ResizeObserver(sizePreview).observe(byId('stage'));
 void restore();

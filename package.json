@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "build": "node scripts/build-pages.mjs"
+    "build": "node scripts/build-pages.mjs",
+    "test": "node --test"
   },
   "dependencies": {
     "@ffmpeg/core": "0.12.10",

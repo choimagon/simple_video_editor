@@ -1,5 +1,5 @@
 import { FFmpeg } from './vendor/ffmpeg/index.js';
-import { safeInput, videoMetadata, outputSize, outputDuration, clipArgs, concatArgs } from './media-tools.mjs';
+import { safeInput, videoMetadata, outputSize, planClips, clipArgs, concatArgs } from './media-tools.mjs';
 
 const core = new URL('./vendor/core/ffmpeg-core.js', import.meta.url);
 const wasm = new URL('./vendor/core/ffmpeg-core.wasm', import.meta.url);
@@ -40,14 +40,16 @@ async function withFiles(inputFiles, run) {
     try {
       return await run(ffmpeg, folder, inputs);
     } finally {
-      await ffmpeg.unmount(inputs);
+      if (ffmpeg.loaded) await ffmpeg.unmount(inputs);
     }
   } finally {
-    await ffmpeg.deleteDir(inputs);
-    for (const { name } of await ffmpeg.listDir(folder)) {
-      if (name !== '.' && name !== '..') await ffmpeg.deleteFile(folder + '/' + name);
+    if (ffmpeg.loaded) {
+      await ffmpeg.deleteDir(inputs);
+      for (const { name } of await ffmpeg.listDir(folder)) {
+        if (name !== '.' && name !== '..') await ffmpeg.deleteFile(folder + '/' + name);
+      }
+      await ffmpeg.deleteDir(folder);
     }
-    await ffmpeg.deleteDir(folder);
   }
 }
 
@@ -118,33 +120,40 @@ export function addMedia(file) {
       const id = crypto.randomUUID();
       files.set(id, { file, width, height, videoIndex: video.index, audioIndex: audio?.index });
       return {
-        id, name: file.name, duration, width, height, hasThumb: Boolean(thumbnailUrl),
+        id, name: file.name, duration, width, height, hasThumb: Boolean(thumbnailUrl), hasAudio: !!audio,
         videoUrl: URL.createObjectURL(preview), thumbnailUrl,
       };
     });
   });
 }
 
-export function renderMovie(clips, onProgress) {
+export function renderMovie(clips, settings, onProgress, signal) {
   return serialize(async () => {
+    signal.throwIfAborted();
     if (clips.length > 300) throw new Error('내보낼 클립을 300개 이하로 추가해 주세요.');
     const sources = new Map(clips.map(({ assetId }) => [assetId, files.get(assetId)]));
     if ([...sources.values()].some((source) => !source)) throw new Error('원본 영상을 다시 불러와 주세요.');
     const input = Array.from(sources, ([id, source]) => new File([source.file], id));
+    const current = await getEngine();
+    signal.throwIfAborted();
+    function abort() {
+      current.terminate();
+      engine = undefined;
+    }
+    signal.addEventListener('abort', abort, { once: true });
     return withFiles(input, async (ffmpeg, folder, inputs) => {
       const first = sources.get(clips[0].assetId);
-      const [width, height] = outputSize(first.width, first.height);
-      const planned = clips.map((clip) => ({ ...clip, source: sources.get(clip.assetId), output: outputDuration(clip.start, clip.end, clip.rate) }));
+      const [width, height] = outputSize(first.width, first.height, settings);
+      const planned = planClips(clips, settings.fps).map((clip) => ({ ...clip, source: sources.get(clip.assetId) }));
       const total = planned.reduce((sum, clip) => sum + clip.output, 0);
       let rendered = 0;
       const list = [];
       for (const [index, clip] of planned.entries()) {
         const filename = `part-${index}.mkv`;
-        const [w, h] = fit(clip.source, width, height);
         const progress = ({ time }) => onProgress(.96 * (rendered + Math.min(clip.output, Math.max(0, time / 1e6))) / total);
         ffmpeg.on('progress', progress);
         try {
-          await execute(ffmpeg, clipArgs(clip, inputs + '/' + clip.assetId, width, height, folder + '/' + filename, `scale=${w}:${h}`));
+          await execute(ffmpeg, clipArgs(clip, inputs + '/' + clip.assetId, width, height, folder + '/' + filename, settings));
         } finally {
           ffmpeg.off('progress', progress);
         }
@@ -155,8 +164,8 @@ export function renderMovie(clips, onProgress) {
       const playlist = folder + '/concat.txt';
       const output = folder + '/cutroom.mp4';
       await ffmpeg.writeFile(playlist, new TextEncoder().encode(list.join('\n') + '\n'));
-      await execute(ffmpeg, concatArgs(playlist, output));
+      await execute(ffmpeg, concatArgs(playlist, output, settings));
       return URL.createObjectURL(await blob(ffmpeg, output, 'video/mp4'));
-    });
+    }).finally(() => signal.removeEventListener('abort', abort));
   });
 }
